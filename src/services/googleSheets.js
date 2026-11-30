@@ -265,14 +265,29 @@ function looksLikeCombinedDateValue(formattedVal, unformattedVal) {
   return /[-/.,]/.test(s) || /\b[a-zA-Z]{3,}\b/.test(s);
 }
 
+function getServiceAccountSheetsClient() {
+  const credsPath = config.GOOGLE_CREDENTIALS_PATH;
+  if (!fs.existsSync(credsPath)) return null;
+  try {
+    const auth = new google.auth.GoogleAuth({
+      keyFile: credsPath,
+      scopes: ['https://www.googleapis.com/auth/spreadsheets.readonly']
+    });
+    return {
+      client: google.sheets({ version: 'v4', auth }),
+      authType: 'Service Account'
+    };
+  } catch (e) {
+    console.warn('[GoogleSheets] Service account init error:', e.message);
+    return null;
+  }
+}
+
 /**
  * Returns an active Google Sheets API client (OAuth2 user session if signed in, or Service Account credentials.json).
+ * Synchronous fallback — prefer getSheetsClientAsync() for automatic token refresh.
  */
 function getSheetsClient() {
-  const credsPath = config.GOOGLE_CREDENTIALS_PATH;
-  const hasCreds = fs.existsSync(credsPath);
-
-  // Check 1: Google OAuth2 (Sign In with Google)
   const oauthSheets = googleAuth.getAuthenticatedSheetsClient();
   const oauthStatus = googleAuth.getAuthStatus();
 
@@ -283,23 +298,36 @@ function getSheetsClient() {
     };
   }
 
-  // Check 2: Service Account (credentials.json)
-  if (hasCreds) {
-    try {
-      const auth = new google.auth.GoogleAuth({
-        keyFile: credsPath,
-        scopes: ['https://www.googleapis.com/auth/spreadsheets.readonly']
-      });
-      return {
-        client: google.sheets({ version: 'v4', auth }),
-        authType: 'Service Account'
-      };
-    } catch (e) {
-      console.warn('[GoogleSheets] Service account init error:', e.message);
-    }
+  return getServiceAccountSheetsClient();
+}
+
+/**
+ * Async Sheets client with proactive OAuth access-token refresh.
+ */
+async function getSheetsClientAsync() {
+  const oauthResult = await googleAuth.getAuthenticatedSheetsClientAsync();
+  if (oauthResult.client) {
+    const oauthStatus = googleAuth.getAuthStatus();
+    return {
+      client: oauthResult.client,
+      authType: `OAuth2 (${oauthStatus.userEmail || 'Google User'})`,
+      authError: null
+    };
   }
 
-  return null;
+  const serviceAccount = getServiceAccountSheetsClient();
+  if (serviceAccount) {
+    return { ...serviceAccount, authError: null };
+  }
+
+  return {
+    client: null,
+    authType: null,
+    authError: oauthResult.authError || {
+      reason: 'AUTH_REQUIRED',
+      message: 'Please sign in with Google or configure credentials.json in Settings.'
+    }
+  };
 }
 
 /**
@@ -437,7 +465,9 @@ async function fetchBranchStudents(branch, sheetsClientWrapper) {
     const statusCode = err?.code || err?.response?.status;
     let friendlyMsg = rawMsg;
 
-    if (statusCode === 403 || /insufficient.*(permission|scope)|caller does not have permission/i.test(rawMsg)) {
+    if (statusCode === 401 || googleAuth.isInvalidGrantError(err) || /invalid_grant|unauthorized|login required/i.test(rawMsg)) {
+      friendlyMsg = `Google sign-in expired (${authType}). Open Settings and sign in with Google again.`;
+    } else if (statusCode === 403 || /insufficient.*(permission|scope)|caller does not have permission/i.test(rawMsg)) {
       if (/scope|insufficient permission/i.test(rawMsg)) {
         friendlyMsg = `Insufficient Permission (${authType}): Check "See all your Google Spreadsheets" when signing in with Google, or ensure this sheet is shared with ${authType}.`;
       } else {
@@ -449,7 +479,7 @@ async function fetchBranchStudents(branch, sheetsClientWrapper) {
     return {
       branchId: branch.id,
       branchName: branch.name,
-      status: 'ERROR',
+      status: (statusCode === 401 || googleAuth.isInvalidGrantError(err)) ? 'REAUTH_REQUIRED' : 'ERROR',
       students: [],
       error: friendlyMsg
     };
@@ -483,15 +513,17 @@ async function fetchStudentsFromSheet(forceRefresh = false) {
 
   inflightFetchPromise = (async () => {
     const currentSettings = settings.loadSettings();
-    const sheetsClientWrapper = getSheetsClient();
+    const sheetsClientWrapper = await getSheetsClientAsync();
 
-    if (!sheetsClientWrapper) {
+    if (!sheetsClientWrapper.client) {
+      const authError = sheetsClientWrapper.authError || {};
+      const status = authError.reason === 'REAUTH_REQUIRED' ? 'REAUTH_REQUIRED' : 'AUTH_REQUIRED';
       return {
         source: 'GOOGLE_SHEETS',
-        status: 'AUTH_REQUIRED',
+        status,
         students: [],
         branchesReport: [],
-        warning: 'Please sign in with Google or configure credentials.json in Settings.'
+        warning: authError.message || 'Please sign in with Google or configure credentials.json in Settings.'
       };
     }
 
@@ -534,17 +566,31 @@ async function fetchStudentsFromSheet(forceRefresh = false) {
     });
 
     const connectedCount = branchesReport.filter(r => r.status === 'CONNECTED').length;
+    const reauthCount = branchesReport.filter(r => r.status === 'REAUTH_REQUIRED').length;
     console.log(`[GoogleSheets] Multi-branch sync complete: ${aggregatedStudents.length} total students from ${connectedCount}/${activeBranches.length} branch(es).`);
+
+    let overallStatus = 'ERROR';
+    let message = `Synced ${aggregatedStudents.length} students across ${connectedCount} branch sheet(s).`;
+    if (connectedCount > 0) {
+      overallStatus = 'CONNECTED';
+    } else if (reauthCount > 0) {
+      overallStatus = 'REAUTH_REQUIRED';
+      message = branchesReport.find(r => r.status === 'REAUTH_REQUIRED')?.error
+        || 'Google sign-in expired. Open Settings and sign in again.';
+    } else {
+      message = branchesReport.find(r => r.error)?.error || message;
+    }
 
     const result = {
       source: 'GOOGLE_SHEETS',
-      status: connectedCount > 0 ? 'CONNECTED' : 'ERROR',
+      status: overallStatus,
       authType: sheetsClientWrapper.authType,
       totalBranches: activeBranches.length,
       connectedBranches: connectedCount,
       branchesReport,
       students: aggregatedStudents,
-      message: `Synced ${aggregatedStudents.length} students across ${connectedCount} branch sheet(s).`
+      message,
+      warning: overallStatus === 'REAUTH_REQUIRED' ? message : undefined
     };
 
     cachedSheetResult = result;
@@ -569,9 +615,14 @@ async function testGoogleSheetsConnection(specificBranchId = null) {
     if (!branch) {
       return { success: false, status: 'NOT_FOUND', error: `Branch not found` };
     }
-    const wrapper = getSheetsClient();
-    if (!wrapper) {
-      return { success: false, status: 'AUTH_REQUIRED', error: 'Authentication required' };
+    const wrapper = await getSheetsClientAsync();
+    if (!wrapper.client) {
+      const authError = wrapper.authError || {};
+      return {
+        success: false,
+        status: authError.reason === 'REAUTH_REQUIRED' ? 'REAUTH_REQUIRED' : 'AUTH_REQUIRED',
+        error: authError.message || 'Authentication required'
+      };
     }
     const res = await fetchBranchStudents(branch, wrapper);
     return {
@@ -614,6 +665,7 @@ module.exports = {
   identifyColumnsFromRows,
   inferColumnDateOrder,
   getSheetsClient,
+  getSheetsClientAsync,
   identifyColumns: (headerRow) => {
     const res = identifyColumnsFromRows([headerRow]);
     return {

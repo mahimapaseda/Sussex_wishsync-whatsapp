@@ -350,9 +350,9 @@ function updateStatusUI(data) {
 
   // Google Sheets Status
   const sheets = data.sheets || {};
-  let sheetsLabel = 'Disconnected';
+  let sheetsLabel = 'Sync error';
   let sheetsClass = 'font-medium text-red-700 dark:text-red-400';
-  let sheetsTooltip = sheets.message || sheets.warning || 'Connection error';
+  let sheetsTooltip = sheets.message || sheets.warning || sheets.error || 'Connection error';
 
   if (sheets.status === 'CONNECTED') {
     sheetsLabel = `Connected (${sheets.count || 0} rows)`;
@@ -362,6 +362,14 @@ function updateStatusUI(data) {
     sheetsLabel = 'Not linked';
     sheetsClass = 'font-medium text-[var(--text-muted)]';
     sheetsTooltip = 'Add your Google Sheet link in Branches';
+  } else if (sheets.status === 'REAUTH_REQUIRED') {
+    sheetsLabel = 'Re-sign in needed';
+    sheetsClass = 'font-medium text-amber-700 dark:text-amber-400';
+    sheetsTooltip = sheets.message || sheets.error || 'Google sign-in expired. Open Settings and sign in again.';
+  } else if (sheets.status === 'AUTH_REQUIRED') {
+    sheetsLabel = 'Sign in required';
+    sheetsClass = 'font-medium text-amber-700 dark:text-amber-400';
+    sheetsTooltip = sheets.message || sheets.warning || 'Sign in with Google in Settings';
   }
 
   [sheetsStatusText, mobileSheetsStatusText].forEach(el => {
@@ -1221,7 +1229,14 @@ async function loadSettingsIntoModal() {
       fetchUpdaterStatus().catch(() => {});
     }
 
-    if (authRes.signedIn && authRes.userEmail) {
+    if (authRes.needsReauth && authRes.userEmail) {
+      googleAuthStatusPill.textContent = 'Session expired';
+      googleAuthStatusPill.className = 'px-2 py-0.5 text-[11px] font-medium rounded bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800';
+      googleUserDisplayTitle.textContent = authRes.userEmail;
+      googleUserDisplaySubtitle.textContent = authRes.reauthReason || 'Google sign-in expired. Click Sign in with Google again (keep Spreadsheet access checked).';
+      googleSignInBtn.classList.remove('hidden');
+      googleSignOutBtn.classList.remove('hidden');
+    } else if (authRes.signedIn && authRes.userEmail) {
       if (authRes.hasSheetsScope === false) {
         googleAuthStatusPill.textContent = 'Missing Sheets Permission';
         googleAuthStatusPill.className = 'px-2 py-0.5 text-[11px] font-medium rounded bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800';
@@ -1233,7 +1248,9 @@ async function loadSettingsIntoModal() {
         googleAuthStatusPill.textContent = 'Signed in';
         googleAuthStatusPill.className = 'px-2 py-0.5 text-[11px] font-medium rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800';
         googleUserDisplayTitle.textContent = authRes.userEmail;
-        googleUserDisplaySubtitle.textContent = 'Connected. Private Google Sheets access is active.';
+        googleUserDisplaySubtitle.textContent = authRes.hasRefreshToken === false
+          ? 'Connected, but missing refresh token — sign out and sign in once more for lasting access.'
+          : 'Connected. Private Google Sheets access is active.';
         googleSignInBtn.classList.add('hidden');
         googleSignOutBtn.classList.remove('hidden');
       }

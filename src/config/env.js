@@ -57,6 +57,29 @@ if (!fs.existsSync(ASSETS_DIR)) {
 const SENT_LOG_PATH = path.join(DATA_DIR, 'sent_log.json');
 const SAMPLE_CSV_PATH = path.join(LOCAL_DATA_DIR, 'sample_students.csv');
 
+/**
+ * Prefer writable AppData credentials for packaged installs.
+ * Falls back to project-root credentials.json in development.
+ */
+function resolveGoogleCredentialsPath() {
+  if (process.env.GOOGLE_CREDENTIALS_PATH) {
+    return path.resolve(ROOT_DIR, process.env.GOOGLE_CREDENTIALS_PATH);
+  }
+  const appDataCreds = path.join(DATA_DIR, 'credentials.json');
+  const rootCreds = path.join(ROOT_DIR, 'credentials.json');
+  if (fs.existsSync(appDataCreds)) return appDataCreds;
+  if (DATA_DIR !== LOCAL_DATA_DIR && fs.existsSync(rootCreds)) {
+    try {
+      fs.copyFileSync(rootCreds, appDataCreds);
+      return appDataCreds;
+    } catch (e) {
+      return rootCreds;
+    }
+  }
+  if (fs.existsSync(rootCreds)) return rootCreds;
+  return appDataCreds;
+}
+
 module.exports = {
   ROOT_DIR,
   DATA_DIR,
@@ -68,7 +91,7 @@ module.exports = {
   OPEN_BROWSER_ON_BOOT: process.env.OPEN_BROWSER_ON_BOOT !== 'false',
   SPREADSHEET_ID: process.env.SPREADSHEET_ID || '',
   SHEET_NAME: process.env.SHEET_NAME || 'INQUIRY DETAILS 2026/27',
-  GOOGLE_CREDENTIALS_PATH: path.resolve(ROOT_DIR, process.env.GOOGLE_CREDENTIALS_PATH || 'credentials.json'),
+  GOOGLE_CREDENTIALS_PATH: resolveGoogleCredentialsPath(),
   DATA_SOURCE_FALLBACK: process.env.DATA_SOURCE_FALLBACK === 'true',
   WHATSAPP_CLIENT_ID: process.env.WHATSAPP_CLIENT_ID || 'wishsync-session',
   AUTO_SEND_ON_BOOT: process.env.AUTO_SEND_ON_BOOT === 'true',
