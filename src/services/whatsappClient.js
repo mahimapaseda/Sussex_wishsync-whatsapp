@@ -18,8 +18,22 @@ let isDispatching = false;
 const activePhoneDispatches = new Set();
 let retryTimeout = null;
 let authWatchdogTimeout = null;
+let keepAliveInterval = null;
 let consecutiveAuthStalls = 0;
+let consecutiveReconnectAttempts = 0;
 let isShuttingDown = false;
+
+/** Disconnect reasons that mean WhatsApp invalidated the linked device — QR is required. */
+const FATAL_DISCONNECT_REASONS = new Set([
+  'LOGOUT',
+  'UNPAIRED',
+  'UNPAIRED_IDLE',
+  'MULTIDEVICE_UPGRADE'
+]);
+
+/** Soft keep-alive interval — prevents idle WhatsApp Web sessions from going stale. */
+const KEEP_ALIVE_INTERVAL_MS = 4 * 60 * 1000;
+const MAX_SESSION_PRESERVING_RETRIES = 8;
 
 // Ensure auth directory exists in writeable DATA_DIR
 const authDataPath = path.join(config.DATA_DIR, '.wwebjs_auth');
@@ -103,6 +117,78 @@ function clearAuthWatchdog() {
   }
 }
 
+function stopKeepAlive() {
+  if (keepAliveInterval) {
+    clearInterval(keepAliveInterval);
+    keepAliveInterval = null;
+  }
+}
+
+/**
+ * Periodic soft ping so WhatsApp Web does not treat the linked device as idle/dead.
+ * Uses getState() only — never sends messages or marks chats as seen.
+ */
+function startKeepAlive() {
+  stopKeepAlive();
+  keepAliveInterval = setInterval(async () => {
+    if (isShuttingDown || clientStatus !== 'READY' || !client) return;
+    try {
+      const state = await client.getState();
+      if (state && state !== 'CONNECTED') {
+        console.warn(`[WhatsApp] Keep-alive observed non-CONNECTED state: ${state}`);
+      }
+    } catch (err) {
+      console.warn(`[WhatsApp] Keep-alive ping failed: ${err.message}`);
+    }
+  }, KEEP_ALIVE_INTERVAL_MS);
+  if (typeof keepAliveInterval.unref === 'function') {
+    keepAliveInterval.unref();
+  }
+}
+
+function normalizeDisconnectReason(reason) {
+  return String(reason || '').trim().toUpperCase();
+}
+
+function isFatalDisconnect(reason) {
+  return FATAL_DISCONNECT_REASONS.has(normalizeDisconnectReason(reason));
+}
+
+/**
+ * Schedules a reconnect. Preserves LocalAuth session unless WhatsApp invalidated it.
+ */
+function scheduleReconnect({ wipeSession = false, delayMs = 3000, reason = '' } = {}) {
+  if (isShuttingDown) return;
+  if (retryTimeout) {
+    clearTimeout(retryTimeout);
+    retryTimeout = null;
+  }
+
+  if (wipeSession) {
+    consecutiveReconnectAttempts = 0;
+    cleanSessionFolder();
+    console.log(`[WhatsApp] Session cleared (${reason || 'fatal'}). Fresh QR will be required.`);
+  } else {
+    consecutiveReconnectAttempts += 1;
+    const attempt = consecutiveReconnectAttempts;
+    // Exponential backoff capped at 2 minutes — keep LocalAuth on disk.
+    delayMs = Math.min(delayMs * Math.pow(1.5, Math.max(0, attempt - 1)), 120000);
+    console.log(`[WhatsApp] Reconnecting with saved session in ${Math.round(delayMs / 1000)}s (attempt ${attempt}, reason: ${reason || 'transient'})...`);
+
+    if (attempt > MAX_SESSION_PRESERVING_RETRIES) {
+      console.warn('[WhatsApp] Too many reconnect attempts without READY. Clearing session so a fresh QR can be scanned.');
+      consecutiveReconnectAttempts = 0;
+      cleanSessionFolder();
+      delayMs = 2000;
+    }
+  }
+
+  retryTimeout = setTimeout(() => {
+    retryTimeout = null;
+    if (!isShuttingDown) initializeWhatsAppClient();
+  }, delayMs);
+}
+
 /**
  * Initializes the WhatsApp Web client with LocalAuth.
  */
@@ -115,6 +201,7 @@ function initializeWhatsAppClient() {
     retryTimeout = null;
   }
   clearAuthWatchdog();
+  stopKeepAlive();
 
   if (client) {
     return client;
@@ -141,7 +228,7 @@ function initializeWhatsAppClient() {
       },
       authTimeoutMs: 60000,
       deviceName: 'WishSync',
-      browserName: 'WishSync',
+      browserName: 'Chrome',
       puppeteer: {
         headless: true,
         executablePath: chromePath,
@@ -173,6 +260,7 @@ function initializeWhatsAppClient() {
 
     client.on('qr', async (qr) => {
       clearAuthWatchdog();
+      stopKeepAlive();
       consecutiveAuthStalls = 0;
       loadingPercent = null;
       console.log('[WhatsApp] QR code received. Scan with your phone.');
@@ -200,7 +288,8 @@ function initializeWhatsAppClient() {
       authWatchdogTimeout = setTimeout(async () => {
         if (isShuttingDown || clientStatus !== 'AUTHENTICATED') return;
         consecutiveAuthStalls += 1;
-        console.warn(`[WhatsApp] Post-auth sync stalled >75s (attempt ${consecutiveAuthStalls}). Restarting client...`);
+        console.warn(`[WhatsApp] Post-auth sync stalled >75s (attempt ${consecutiveAuthStalls}). Restarting client (session preserved)...`);
+        stopKeepAlive();
         try {
           if (client) await client.destroy();
         } catch (e) {}
@@ -208,17 +297,20 @@ function initializeWhatsAppClient() {
         client = null;
         clientInfo = null;
         loadingPercent = null;
-        if (consecutiveAuthStalls >= 2) {
+        // Only wipe after many stalls — transient Chromium hangs are common on 4GB PCs.
+        if (consecutiveAuthStalls >= 4) {
           console.warn('[WhatsApp] Repeated post-auth stalls. Clearing session to generate a fresh QR.');
-          cleanSessionFolder();
           consecutiveAuthStalls = 0;
+          scheduleReconnect({ wipeSession: true, delayMs: 2000, reason: 'auth_stall' });
+        } else {
+          scheduleReconnect({ wipeSession: false, delayMs: 3000, reason: 'auth_stall' });
         }
-        initializeWhatsAppClient();
       }, 75000);
     });
 
     client.on('auth_failure', async (msg) => {
       clearAuthWatchdog();
+      stopKeepAlive();
       if (isShuttingDown) return;
       consecutiveAuthStalls = 0;
       loadingPercent = null;
@@ -231,26 +323,29 @@ function initializeWhatsAppClient() {
       } catch (e) {}
       if (isShuttingDown) return;
       client = null;
-      cleanSessionFolder();
-      retryTimeout = setTimeout(() => initializeWhatsAppClient(), 2000);
+      scheduleReconnect({ wipeSession: true, delayMs: 2000, reason: 'auth_failure' });
     });
 
     client.on('ready', () => {
       clearAuthWatchdog();
       consecutiveAuthStalls = 0;
+      consecutiveReconnectAttempts = 0;
       loadingPercent = 100;
       console.log('[WhatsApp] Client is ready to send messages!');
       clientStatus = 'READY';
       latestQrCode = null;
       latestQrDataUrl = null;
       clientInfo = client.info || { wid: { user: 'Connected' } };
+      startKeepAlive();
     });
 
     client.on('disconnected', async (reason) => {
       clearAuthWatchdog();
+      stopKeepAlive();
       if (isShuttingDown) return;
       loadingPercent = null;
-      console.warn('[WhatsApp] Client disconnected:', reason);
+      const normalized = normalizeDisconnectReason(reason);
+      console.warn(`[WhatsApp] Client disconnected: ${reason} (normalized: ${normalized || 'UNKNOWN'})`);
       clientStatus = 'DISCONNECTED';
       clientInfo = null;
       latestQrCode = null;
@@ -261,13 +356,19 @@ function initializeWhatsAppClient() {
       if (isShuttingDown) return;
       client = null;
 
-      cleanSessionFolder();
-      console.log('[WhatsApp] Auto-recovering: generating fresh QR session in 2s...');
-      retryTimeout = setTimeout(() => initializeWhatsAppClient(), 2000);
+      // CRITICAL: Do NOT wipe LocalAuth on transient disconnects.
+      // Wiping forced users to re-scan QR every few days after idle/network blips.
+      const fatal = isFatalDisconnect(reason);
+      scheduleReconnect({
+        wipeSession: fatal,
+        delayMs: fatal ? 2000 : 5000,
+        reason: normalized || String(reason || 'unknown')
+      });
     });
 
     client.initialize().catch(async (err) => {
       clearAuthWatchdog();
+      stopKeepAlive();
       if (isShuttingDown) return;
       loadingPercent = null;
       console.error('[WhatsApp] Client initialization failed:', err.message);
@@ -278,19 +379,18 @@ function initializeWhatsAppClient() {
       if (isShuttingDown) return;
       client = null;
 
-      cleanSessionFolder();
-      console.log('[WhatsApp] Retrying client initialization in 3 seconds...');
-      retryTimeout = setTimeout(() => initializeWhatsAppClient(), 3000);
+      // Preserve session on Chromium/init crashes — LocalAuth restore avoids QR.
+      scheduleReconnect({ wipeSession: false, delayMs: 5000, reason: `init_error:${err.message}` });
     });
 
   } catch (err) {
     clearAuthWatchdog();
+    stopKeepAlive();
     if (isShuttingDown) return client;
     loadingPercent = null;
     console.error('[WhatsApp] Failed to instantiate WhatsApp client:', err.message);
     clientStatus = 'ERROR';
-    cleanSessionFolder();
-    retryTimeout = setTimeout(() => initializeWhatsAppClient(), 3000);
+    scheduleReconnect({ wipeSession: false, delayMs: 5000, reason: `instantiate_error:${err.message}` });
   }
 
   return client;
@@ -719,7 +819,9 @@ async function resetSession() {
     retryTimeout = null;
   }
   clearAuthWatchdog();
+  stopKeepAlive();
   consecutiveAuthStalls = 0;
+  consecutiveReconnectAttempts = 0;
   try {
     if (client) {
       try {
@@ -773,6 +875,7 @@ async function shutdown() {
       retryTimeout = null;
     }
     clearAuthWatchdog();
+    stopKeepAlive();
     isDispatching = false;
     clientStatus = 'DISCONNECTED';
 
