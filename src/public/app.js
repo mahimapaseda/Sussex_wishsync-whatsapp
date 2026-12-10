@@ -151,17 +151,6 @@ const reportToDate = document.getElementById('reportToDate');
 const reportBranchSelect = document.getElementById('reportBranchSelect');
 const downloadReportBtn = document.getElementById('downloadReportBtn');
 
-// Excel Report Elements
-const openReportModalBtn = document.getElementById('openReportModalBtn');
-const reportModal = document.getElementById('reportModal');
-const closeReportModalBtn = document.getElementById('closeReportModalBtn');
-const cancelReportBtn = document.getElementById('cancelReportBtn');
-const reportForm = document.getElementById('reportForm');
-const reportFromDate = document.getElementById('reportFromDate');
-const reportToDate = document.getElementById('reportToDate');
-const reportBranchSelect = document.getElementById('reportBranchSelect');
-const downloadReportBtn = document.getElementById('downloadReportBtn');
-
 // Manual Phone Number Dispatch Elements
 const openManualSendModalBtn = document.getElementById('openManualSendModalBtn');
 const navManualSendBtn = document.getElementById('navManualSendBtn');
