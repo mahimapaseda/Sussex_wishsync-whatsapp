@@ -663,12 +663,29 @@ async function sendWishToStudent(student, template = config.DEFAULT_TEMPLATE, fo
     ? student.branchCustomTemplate
     : template;
   const message = matcher.formatMessage(effectiveTemplate, student);
+  const ledgerYear = student.ledgerYear || today.year;
+
+  const recordFailure = (errMessage) => {
+    try {
+      ledger.recordFailed({
+        phone,
+        name: student.name,
+        branch: student.branch || null,
+        branchId: student.branchId || null,
+        year: ledgerYear,
+        date: today.dateString,
+        error: errMessage
+      });
+    } catch (e) {
+      console.warn('[WhatsApp] Could not record failed dispatch:', e.message);
+    }
+  };
 
   if (!phone || !student.isPhoneValid) {
-    throw new Error(`Invalid phone number for student ${student.name}: ${student.phoneRaw}`);
+    const errMessage = `Invalid phone number for student ${student.name}: ${student.phoneRaw}`;
+    recordFailure(errMessage);
+    throw new Error(errMessage);
   }
-
-  const ledgerYear = student.ledgerYear || today.year;
 
   // Deduplication check (unless force is requested, e.g. manual/resend dispatch)
   if (!force && ledger.hasBeenSentThisYear(phone, ledgerYear)) {
@@ -684,6 +701,7 @@ async function sendWishToStudent(student, template = config.DEFAULT_TEMPLATE, fo
   if (clientStatus !== 'READY' || !client) {
     // Return fallback info if client is not ready
     const fallback = generateFallbackLinks(phone, message);
+    recordFailure(`WhatsApp client not ready (Status: ${clientStatus}).`);
     throw new Error(`WhatsApp client not ready (Status: ${clientStatus}). Use desktop link: ${fallback.desktopUri}`);
   }
 
@@ -727,6 +745,7 @@ async function sendWishToStudent(student, template = config.DEFAULT_TEMPLATE, fo
     };
   } catch (err) {
     console.error(`[WhatsApp] Failed to send message to ${student.name} (${phone}):`, err.message);
+    recordFailure(err.message);
     throw err;
   } finally {
     activePhoneDispatches.delete(phone);

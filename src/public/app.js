@@ -140,6 +140,28 @@ const templateTextarea = document.getElementById('templateTextarea');
 const templatePreviewText = document.getElementById('templatePreviewText');
 const toastContainer = document.getElementById('toastContainer');
 
+// Excel Report Elements
+const openReportModalBtn = document.getElementById('openReportModalBtn');
+const reportModal = document.getElementById('reportModal');
+const closeReportModalBtn = document.getElementById('closeReportModalBtn');
+const cancelReportBtn = document.getElementById('cancelReportBtn');
+const reportForm = document.getElementById('reportForm');
+const reportFromDate = document.getElementById('reportFromDate');
+const reportToDate = document.getElementById('reportToDate');
+const reportBranchSelect = document.getElementById('reportBranchSelect');
+const downloadReportBtn = document.getElementById('downloadReportBtn');
+
+// Excel Report Elements
+const openReportModalBtn = document.getElementById('openReportModalBtn');
+const reportModal = document.getElementById('reportModal');
+const closeReportModalBtn = document.getElementById('closeReportModalBtn');
+const cancelReportBtn = document.getElementById('cancelReportBtn');
+const reportForm = document.getElementById('reportForm');
+const reportFromDate = document.getElementById('reportFromDate');
+const reportToDate = document.getElementById('reportToDate');
+const reportBranchSelect = document.getElementById('reportBranchSelect');
+const downloadReportBtn = document.getElementById('downloadReportBtn');
+
 // Manual Phone Number Dispatch Elements
 const openManualSendModalBtn = document.getElementById('openManualSendModalBtn');
 const navManualSendBtn = document.getElementById('navManualSendBtn');
@@ -1445,6 +1467,88 @@ function closeManualSendModal() {
   if (manualSendModal) manualSendModal.classList.add('hidden');
 }
 
+function getColomboTodayIso() {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Colombo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(new Date());
+}
+
+function openReportModal() {
+  if (!reportModal) return;
+
+  const todayIso = getColomboTodayIso();
+  if (reportFromDate && !reportFromDate.value) reportFromDate.value = `${todayIso.substring(0, 8)}01`;
+  if (reportToDate && !reportToDate.value) reportToDate.value = todayIso;
+
+  if (reportBranchSelect) {
+    const selected = reportBranchSelect.value || 'ALL';
+    const opts = ['<option value="ALL">All Branches</option>'];
+    currentBranches.forEach(b => {
+      opts.push(`<option value="${escapeHtml(b.id)}">${escapeHtml(b.name)}</option>`);
+    });
+    reportBranchSelect.innerHTML = opts.join('');
+    reportBranchSelect.value = currentBranches.some(b => b.id === selected) ? selected : 'ALL';
+  }
+
+  reportModal.classList.remove('hidden');
+}
+
+function closeReportModal() {
+  if (reportModal) reportModal.classList.add('hidden');
+}
+
+async function handleReportSubmit(e) {
+  e.preventDefault();
+  const from = reportFromDate ? reportFromDate.value : '';
+  const to = reportToDate ? reportToDate.value : '';
+  const branch = reportBranchSelect ? reportBranchSelect.value : 'ALL';
+
+  if (!from || !to) {
+    showToast('Select both a From and a To date.', 'warning');
+    return;
+  }
+  if (from > to) {
+    showToast('The From date must be on or before the To date.', 'warning');
+    return;
+  }
+
+  const params = new URLSearchParams({ from, to, branch });
+  if (downloadReportBtn) downloadReportBtn.disabled = true;
+  showToast('Generating Excel report...', 'info');
+
+  try {
+    const response = await fetch(`/api/reports/excel?${params.toString()}`);
+    if (!response.ok) {
+      let message = `Report generation failed (HTTP ${response.status}).`;
+      try {
+        const data = await response.json();
+        if (data && data.error) message = data.error;
+      } catch (parseErr) {}
+      throw new Error(message);
+    }
+
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `WishSync_Report_${from}_to_${to}.xlsx`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+
+    showToast('Excel report downloaded.', 'success');
+    closeReportModal();
+  } catch (err) {
+    showToast(err.message || 'Failed to generate report.', 'error');
+  } finally {
+    if (downloadReportBtn) downloadReportBtn.disabled = false;
+  }
+}
+
 async function handleManualSendSubmit(e) {
   e.preventDefault();
   const phoneRaw = manualInputPhone.value.trim();
@@ -2102,6 +2206,12 @@ document.addEventListener('DOMContentLoaded', () => {
     manualSendForm.addEventListener('submit', handleManualSendSubmit);
   }
 
+  // Excel Report Modal
+  if (openReportModalBtn) openReportModalBtn.addEventListener('click', openReportModal);
+  if (closeReportModalBtn) closeReportModalBtn.addEventListener('click', closeReportModal);
+  if (cancelReportBtn) cancelReportBtn.addEventListener('click', closeReportModal);
+  if (reportForm) reportForm.addEventListener('submit', handleReportSubmit);
+
   // Developer Modal
   const developerModal = document.getElementById('developerModal');
   const openDeveloperModalBtn = document.getElementById('openDeveloperModalBtn');
@@ -2142,7 +2252,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   // Close open dialogs on backdrop click or Escape key
-  [branchesModal, settingsModal, qrModal, templateModal, manualSendModal, developerModal, updateModal].forEach(modal => {
+  [branchesModal, settingsModal, qrModal, templateModal, manualSendModal, reportModal, developerModal, updateModal].forEach(modal => {
     if (!modal) return;
     modal.addEventListener('click', (e) => {
       if (e.target === modal) modal.classList.add('hidden');
@@ -2151,7 +2261,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      [branchesModal, settingsModal, qrModal, templateModal, manualSendModal, developerModal, updateModal].forEach(modal => {
+      [branchesModal, settingsModal, qrModal, templateModal, manualSendModal, reportModal, developerModal, updateModal].forEach(modal => {
         if (modal && !modal.classList.contains('hidden')) {
           modal.classList.add('hidden');
         }

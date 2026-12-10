@@ -10,6 +10,7 @@ const ledger = require('./services/ledger');
 const settings = require('./services/settings');
 const whatsappClient = require('./services/whatsappClient');
 const updater = require('./services/updater');
+const reportService = require('./services/reportService');
 const pkg = require('../package.json');
 
 // Catch any unhandled Puppeteer navigation/disconnection rejections without crashing server
@@ -159,6 +160,41 @@ app.get('/api/ledger/export', (req, res) => {
     res.send(csvHeader + csvRows);
   } catch (err) {
     res.status(500).send(`Error exporting CSV: ${err.message}`);
+  }
+});
+
+// 3c. Excel Summary Report
+function isValidIsoDate(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [y, m, d] = value.split('-').map(Number);
+  const date = new Date(Date.UTC(y, m - 1, d));
+  return date.getUTCFullYear() === y && date.getUTCMonth() === m - 1 && date.getUTCDate() === d;
+}
+
+app.get('/api/reports/excel', async (req, res) => {
+  try {
+    const today = birthdayMatcher.getCurrentDateInTimezone();
+    const from = req.query.from || `${today.dateString.substring(0, 8)}01`;
+    const to = req.query.to || today.dateString;
+    const branch = req.query.branch || 'ALL';
+
+    if (!isValidIsoDate(from) || !isValidIsoDate(to)) {
+      return res.status(400).json({ success: false, error: 'Dates must be valid and in YYYY-MM-DD format.' });
+    }
+    if (from > to) {
+      return res.status(400).json({ success: false, error: 'The "From" date must be on or before the "To" date.' });
+    }
+    if (branch !== 'ALL' && !settings.getBranches().some(b => b.id === branch)) {
+      return res.status(400).json({ success: false, error: 'Selected branch was not found.' });
+    }
+
+    const buffer = await reportService.generateExcelReport({ from, to, branch });
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="WishSync_Report_${from}_to_${to}.xlsx"`);
+    res.send(Buffer.from(buffer));
+  } catch (err) {
+    console.error('[API] Error generating Excel report:', err.message);
+    res.status(500).json({ success: false, error: err.message });
   }
 });
 

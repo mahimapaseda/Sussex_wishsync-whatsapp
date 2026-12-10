@@ -104,6 +104,41 @@ function recordSent({ phone, name, year, date, branch = null, branchId = null, m
   return ledger.records[key];
 }
 
+const MAX_FAILURE_RECORDS = 2000;
+
+/**
+ * Records a failed dispatch attempt so reports can count failures per branch.
+ */
+function recordFailed({ phone, name, year, date, branch = null, branchId = null, error = '' }) {
+  const ledger = readLedger();
+  if (!Array.isArray(ledger.failures)) {
+    ledger.failures = [];
+  }
+
+  ledger.failures.push({
+    phone: phone || null,
+    name: name || null,
+    branch: branch || null,
+    branchId: branchId || null,
+    year: year ? Number(year) : null,
+    date: date || new Date().toISOString().split('T')[0],
+    timestamp: new Date().toISOString(),
+    error: String(error || '').substring(0, 200)
+  });
+
+  if (ledger.failures.length > MAX_FAILURE_RECORDS) {
+    ledger.failures = ledger.failures.slice(-MAX_FAILURE_RECORDS);
+  }
+
+  saveLedger(ledger);
+  return true;
+}
+
+function getFailedRecords() {
+  const ledger = readLedger();
+  return Array.isArray(ledger.failures) ? ledger.failures : [];
+}
+
 /**
  * Removes a specific sent record by phone and year so it returns to pending status.
  */
@@ -164,6 +199,8 @@ module.exports = {
   getSentRecord,
   hasBeenSentThisYear,
   recordSent,
+  recordFailed,
+  getFailedRecords,
   clearSentRecord,
   getAllSentRecords,
   getSentRecordsByDate,

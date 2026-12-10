@@ -422,6 +422,10 @@
             <i class="fa-solid fa-file-arrow-down text-[11px]"></i>
             <span>Export CSV</span>
           </a>
+          <button id="openReportModalBtn" type="button" class="text-xs font-medium text-[var(--text-secondary)] hover:text-[#1B365D] dark:hover:text-blue-400 flex items-center gap-1.5 transition" title="Generate Excel summary report">
+            <i class="fa-solid fa-file-excel text-[11px]"></i>
+            <span>Generate Report</span>
+          </button>
         </div>
       </div>
 
@@ -910,6 +914,52 @@
               <span>Send Wish</span>
             </button>
           </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Excel Summary Report Modal -->
+  <div id="reportModal" class="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50 hidden">
+    <div class="app-panel rounded-xl max-w-md w-full p-6 shadow-xl relative max-h-[90vh] overflow-y-auto">
+      <button id="closeReportModalBtn" type="button" title="Close" aria-label="Close" class="absolute top-4 right-4 h-8 w-8 rounded-full flex items-center justify-center btn-neutral hover:text-red-600 dark:hover:text-red-400 transition text-sm">
+        <i class="fa-solid fa-xmark"></i>
+      </button>
+
+      <div class="mb-4 pb-3.5 pr-10 border-b border-[var(--border-hairline)]">
+        <h3 class="text-base font-bold text-[var(--text-primary)]">Generate Report</h3>
+        <p class="text-xs text-[var(--text-muted)] mt-0.5">Download an Excel summary of wishes sent, failed, pending and upcoming per branch.</p>
+      </div>
+
+      <form id="reportForm" class="space-y-3.5">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label for="reportFromDate" class="block text-xs font-medium text-[var(--text-secondary)] mb-1">From <span class="text-red-600">*</span></label>
+            <input type="date" id="reportFromDate" class="app-input w-full rounded-md px-3 py-2 text-xs" required>
+          </div>
+          <div>
+            <label for="reportToDate" class="block text-xs font-medium text-[var(--text-secondary)] mb-1">To <span class="text-red-600">*</span></label>
+            <input type="date" id="reportToDate" class="app-input w-full rounded-md px-3 py-2 text-xs" required>
+          </div>
+        </div>
+
+        <div>
+          <label for="reportBranchSelect" class="block text-xs font-medium text-[var(--text-secondary)] mb-1">Branch</label>
+          <select id="reportBranchSelect" class="app-input w-full rounded-md px-3 py-2 text-xs">
+            <option value="ALL">All Branches</option>
+          </select>
+        </div>
+
+        <p class="text-[11px] text-[var(--text-muted)]">Pending Today and Upcoming counts show the current roster, not the selected period.</p>
+
+        <div class="flex items-center justify-end gap-2 pt-3 border-t border-[var(--border-hairline)]">
+          <button type="button" id="cancelReportBtn" class="btn-neutral px-4 py-2 text-xs font-semibold rounded-md">
+            Cancel
+          </button>
+          <button type="submit" id="downloadReportBtn" class="btn-primary px-4 py-2 text-xs font-semibold rounded-md flex items-center gap-1.5 disabled:opacity-50">
+            <i class="fa-solid fa-file-excel"></i>
+            <span>Download Excel</span>
+          </button>
         </div>
       </form>
     </div>
