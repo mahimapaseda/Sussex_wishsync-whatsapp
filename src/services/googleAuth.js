@@ -3,6 +3,7 @@ const path = require('path');
 const { google } = require('googleapis');
 const config = require('../config/env');
 const settings = require('./settings');
+const secureStore = require('./secureStore');
 
 let embeddedSecrets = {};
 try {
@@ -36,12 +37,19 @@ function hasSheetsScope(tokens) {
 function loadStoredTokens() {
   if (!fs.existsSync(TOKEN_PATH)) return null;
   try {
-    const raw = fs.readFileSync(TOKEN_PATH, 'utf8');
-    return JSON.parse(raw);
+    return secureStore.readJson(TOKEN_PATH);
   } catch (e) {
     console.error('[GoogleAuth] Error reading token file:', e.message);
     return null;
   }
+}
+
+/**
+ * Encrypts an existing plaintext token file at startup (Electron only; no-op elsewhere).
+ */
+function migrateTokenStorage() {
+  secureStore.pruneMigrationBackup(TOKEN_PATH);
+  return secureStore.migrateFile(TOKEN_PATH);
 }
 
 function isInvalidGrantError(err) {
@@ -82,6 +90,15 @@ function resolveOAuthCredentials() {
 function saveTokens(partialTokens = {}) {
   try {
     const existing = loadStoredTokens() || {};
+
+    // An encrypted token we cannot decrypt right now must not be replaced by a partial payload
+    // (that would silently drop the refresh token). A complete new sign-in (with refresh token) may replace it.
+    if (Object.keys(existing).length === 0 && fs.existsSync(TOKEN_PATH)
+        && secureStore.isEncryptedFile(TOKEN_PATH) && !partialTokens.refresh_token) {
+      console.warn('[GoogleAuth] Stored token is encrypted and currently unreadable; not overwriting it.');
+      return null;
+    }
+
     const merged = {
       ...existing,
       ...partialTokens,
@@ -106,7 +123,7 @@ function saveTokens(partialTokens = {}) {
       if (merged[key] === undefined) delete merged[key];
     });
 
-    fs.writeFileSync(TOKEN_PATH, JSON.stringify(merged, null, 2), 'utf8');
+    secureStore.writeJson(TOKEN_PATH, merged);
     console.log('[GoogleAuth] Google OAuth tokens saved successfully.');
     return merged;
   } catch (err) {
@@ -430,5 +447,8 @@ module.exports = {
   getAuthenticatedSheetsClientAsync,
   ensureValidAccessToken,
   isInvalidGrantError,
+  migrateTokenStorage,
+  saveTokens,
+  loadStoredTokens,
   TOKEN_PATH
 };

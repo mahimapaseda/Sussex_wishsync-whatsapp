@@ -259,6 +259,40 @@ function getCurrentDateInTimezone(timeZone = config.TIMEZONE) {
 }
 
 /**
+ * Current wall-clock time in the configured timezone as minutes since midnight (0-1439).
+ */
+function getCurrentTimeInTimezone(timeZone = config.TIMEZONE, now = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone,
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23'
+  }).formatToParts(now);
+  const hour = parseInt(parts.find(p => p.type === 'hour').value, 10) % 24;
+  const minute = parseInt(parts.find(p => p.type === 'minute').value, 10);
+  return hour * 60 + minute;
+}
+
+/**
+ * Parses "HH:MM" into minutes since midnight; returns null for empty/invalid input (feature off).
+ */
+function parseClockTime(value) {
+  const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(String(value || '').trim());
+  if (!m) return null;
+  return parseInt(m[1], 10) * 60 + parseInt(m[2], 10);
+}
+
+/**
+ * True when automatic sending is allowed at this moment. With no earliest send time configured this is always true
+ * (default behaviour is unchanged).
+ */
+function isAfterEarliestSendTime(earliestSendTime, timeZone = config.TIMEZONE, now = new Date()) {
+  const threshold = parseClockTime(earliestSendTime);
+  if (threshold === null) return true;
+  return getCurrentTimeInTimezone(timeZone, now) >= threshold;
+}
+
+/**
  * Calculates turning age for a birthday in the current year.
  */
 function calculateTurningAge(birthYear, currentYear) {
@@ -270,8 +304,21 @@ function calculateTurningAge(birthYear, currentYear) {
  * Determines days until next birthday from today.
  * Returns 0 if today, 1-7 for upcoming in the next week, or null if further away.
  */
+function isLeapYear(year) {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+/**
+ * Day of month on which a birthday is celebrated in a given year.
+ * A 29 February birthday is celebrated on 28 February in non-leap years.
+ */
+function getCelebrationDay(bDay, bMonth, year) {
+  if (bMonth === 2 && bDay === 29 && !isLeapYear(year)) return 28;
+  return bDay;
+}
+
 function getDaysUntilBirthday(bDay, bMonth, todayDay, todayMonth, todayYear) {
-  const currentBdayThisYear = new Date(todayYear, bMonth - 1, bDay);
+  const currentBdayThisYear = new Date(todayYear, bMonth - 1, getCelebrationDay(bDay, bMonth, todayYear));
   const todayDate = new Date(todayYear, todayMonth - 1, todayDay);
 
   let diffTime = currentBdayThisYear.getTime() - todayDate.getTime();
@@ -279,7 +326,7 @@ function getDaysUntilBirthday(bDay, bMonth, todayDay, todayMonth, todayYear) {
 
   // If already passed earlier this year, calculate for next year
   if (diffDays < 0) {
-    const nextYearBday = new Date(todayYear + 1, bMonth - 1, bDay);
+    const nextYearBday = new Date(todayYear + 1, bMonth - 1, getCelebrationDay(bDay, bMonth, todayYear + 1));
     diffTime = nextYearBday.getTime() - todayDate.getTime();
     diffDays = Math.round(diffTime / (1000 * 60 * 60 * 24));
   }
@@ -476,7 +523,9 @@ function processStudentRecords(rawStudents, customTodayOrOptions = null, extraOp
     }
 
     // Check if the student's birthday falls on any date in the active check window (today or missed days)
-    const matchedDate = dateRange.find(d => d.day === dobInfo.day && d.month === dobInfo.month);
+    const matchedDate = dateRange.find(
+      d => d.month === dobInfo.month && d.day === getCelebrationDay(dobInfo.day, dobInfo.month, d.year)
+    );
 
     if (matchedDate) {
       const isExactToday = matchedDate.isToday;
@@ -510,7 +559,7 @@ function processStudentRecords(rawStudents, customTodayOrOptions = null, extraOp
       };
 
       const sentRecord = phoneInfo.sanitized
-        ? ledger.getSentRecord(phoneInfo.sanitized, matchYear)
+        ? ledger.getSentRecord(phoneInfo.sanitized, matchYear, name)
         : null;
       const alreadySent = Boolean(sentRecord && sentRecord.status === 'SENT');
 
@@ -595,6 +644,11 @@ module.exports = {
   parseDateOfBirth,
   getCurrentDateInTimezone,
   calculateTurningAge,
+  isLeapYear,
+  getCelebrationDay,
+  getCurrentTimeInTimezone,
+  parseClockTime,
+  isAfterEarliestSendTime,
   getDaysUntilBirthday,
   getWeekdayAndPreviousDay,
   getMissedDateRange,

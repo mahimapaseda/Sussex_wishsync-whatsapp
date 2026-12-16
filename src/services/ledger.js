@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const config = require('../config/env');
+const backup = require('./backup');
 
 const LEDGER_PATH = config.SENT_LOG_PATH;
 
@@ -8,22 +9,63 @@ const LEDGER_PATH = config.SENT_LOG_PATH;
  * Reads the ledger from disk safely.
  * Returns an object with records keyed by `${phone}_${year}` and an items array.
  */
-function readLedger() {
+function parseLedgerFile(filePath) {
+  const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error('Ledger file does not contain a JSON object.');
+  }
+  if (!data.records) {
+    data.records = {};
+  }
+  return data;
+}
+
+/**
+ * A corrupted ledger must never be silently replaced by an empty one (that would allow duplicate wishes).
+ * The damaged file is kept aside for inspection and the newest valid backup is restored.
+ */
+function recoverFromCorruptLedger(parseError) {
+  console.error('[Ledger] Failed to read ledger file:', parseError.message);
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const corruptPath = path.join(path.dirname(LEDGER_PATH), `sent_log.corrupt-${stamp}.json`);
   try {
-    if (!fs.existsSync(LEDGER_PATH)) {
-      const initial = { records: {}, updatedAt: new Date().toISOString() };
+    fs.renameSync(LEDGER_PATH, corruptPath);
+    console.error(`[Ledger] Damaged ledger preserved as ${corruptPath}`);
+  } catch (e) {
+    console.error('[Ledger] Could not set aside damaged ledger:', e.message);
+  }
+
+  const backupPath = backup.getLatestBackup('sent_log.json');
+  if (backupPath) {
+    try {
+      const restored = parseLedgerFile(backupPath);
+      fs.copyFileSync(backupPath, LEDGER_PATH);
+      console.warn(`[Ledger] Restored delivery history from backup: ${backupPath}`);
+      return restored;
+    } catch (e) {
+      console.error('[Ledger] Backup restore failed:', e.message);
+    }
+  }
+
+  console.error('[Ledger] No valid backup available; starting a new ledger.');
+  return { records: {}, updatedAt: new Date().toISOString() };
+}
+
+function readLedger() {
+  if (!fs.existsSync(LEDGER_PATH)) {
+    const initial = { records: {}, updatedAt: new Date().toISOString() };
+    try {
       fs.writeFileSync(LEDGER_PATH, JSON.stringify(initial, null, 2), 'utf8');
-      return initial;
+    } catch (err) {
+      console.error('[Ledger] Could not create ledger file:', err.message);
     }
-    const raw = fs.readFileSync(LEDGER_PATH, 'utf8');
-    const data = JSON.parse(raw);
-    if (!data.records) {
-      data.records = {};
-    }
-    return data;
+    return initial;
+  }
+
+  try {
+    return parseLedgerFile(LEDGER_PATH);
   } catch (err) {
-    console.error('[Ledger] Failed to read ledger file, initializing fresh:', err.message);
-    return { records: {}, updatedAt: new Date().toISOString() };
+    return recoverFromCorruptLedger(err);
   }
 }
 
@@ -57,20 +99,81 @@ function getRecordKey(phone, year) {
 }
 
 /**
- * Returns the stored ledger record for a phone/year, or null if not present.
+ * Normalizes a student name for comparison (case, spacing and punctuation insensitive).
  */
-function getSentRecord(phone, year) {
-  if (!phone || !year) return null;
-  const ledger = readLedger();
-  const key = getRecordKey(phone, year);
-  return ledger.records[key] || null;
+function normalizeName(name) {
+  return String(name || '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 /**
- * Checks if a birthday wish has already been sent to this phone in the given year.
+ * Key used when two different students share one phone number (e.g. siblings) in the same year.
+ * The first student for a phone/year always keeps the legacy `${phone}_${year}` key so that data stays
+ * readable by older WishSync versions.
  */
-function hasBeenSentThisYear(phone, year) {
-  const record = getSentRecord(phone, year);
+function getNamedRecordKey(phone, year, name) {
+  return `${phone}_${year}_${normalizeName(name).replace(/\s/g, '-')}`;
+}
+
+/**
+ * Decides whether two names refer to the same student. Deliberately tolerant (spelling/spacing edits in the
+ * sheet must not cause a second wish), but different first names count as different people.
+ */
+function isSamePerson(nameA, nameB) {
+  const a = normalizeName(nameA);
+  const b = normalizeName(nameB);
+  if (!a || !b) return true; // missing name information: behave like the legacy per-phone check
+  if (a === b) return true;
+  if (a.split(' ')[0] === b.split(' ')[0]) return true;
+  const [shorter, longer] = a.length <= b.length ? [a, b] : [b, a];
+  return shorter.length >= 4 && longer.includes(shorter);
+}
+
+/**
+ * Locates the ledger record for this phone/year/student.
+ * Returns { key, record } or { key: null, record: null }.
+ */
+function findRecord(ledgerData, phone, year, name) {
+  const namedKey = name ? getNamedRecordKey(phone, year, name) : null;
+  if (namedKey && ledgerData.records[namedKey]) {
+    return { key: namedKey, record: ledgerData.records[namedKey] };
+  }
+
+  const legacyKey = getRecordKey(phone, year);
+  const legacyRecord = ledgerData.records[legacyKey];
+  if (legacyRecord && isSamePerson(legacyRecord.name, name)) {
+    return { key: legacyKey, record: legacyRecord };
+  }
+
+  // Siblings sharing a phone: a differently-named record may have been stored under its own key
+  if (name) {
+    const prefix = `${legacyKey}_`;
+    for (const [key, record] of Object.entries(ledgerData.records)) {
+      if (key.startsWith(prefix) && isSamePerson(record.name, name)) {
+        return { key, record };
+      }
+    }
+  }
+  return { key: null, record: null };
+}
+
+/**
+ * Returns the stored ledger record for a phone/year (and optionally student name), or null if not present.
+ */
+function getSentRecord(phone, year, name) {
+  if (!phone || !year) return null;
+  const ledgerData = readLedger();
+  return findRecord(ledgerData, phone, year, name).record;
+}
+
+/**
+ * Checks if a birthday wish has already been sent to this phone (and student) in the given year.
+ */
+function hasBeenSentThisYear(phone, year, name) {
+  const record = getSentRecord(phone, year, name);
   return Boolean(record && record.status === 'SENT');
 }
 
@@ -83,7 +186,17 @@ function recordSent({ phone, name, year, date, branch = null, branchId = null, m
   }
 
   const ledger = readLedger();
-  const key = getRecordKey(phone, year);
+  // Same student already recorded -> update that entry; legacy key free -> use it (keeps old versions compatible);
+  // legacy key held by a different student sharing this phone (sibling) -> use a name-specific key.
+  const existing = findRecord(ledger, phone, year, name);
+  let key;
+  if (existing.key) {
+    key = existing.key;
+  } else if (!ledger.records[getRecordKey(phone, year)] || !name) {
+    key = getRecordKey(phone, year);
+  } else {
+    key = getNamedRecordKey(phone, year, name);
+  }
 
   ledger.records[key] = {
     key,
@@ -142,11 +255,11 @@ function getFailedRecords() {
 /**
  * Removes a specific sent record by phone and year so it returns to pending status.
  */
-function clearSentRecord(phone, year) {
+function clearSentRecord(phone, year, name) {
   if (!phone || !year) return false;
   const ledger = readLedger();
-  const key = getRecordKey(phone, year);
-  if (!ledger.records[key]) {
+  const { key } = findRecord(ledger, String(phone), year, name);
+  if (!key) {
     return false;
   }
   delete ledger.records[key];
@@ -196,6 +309,9 @@ function setLastRunDate(dateString) {
 module.exports = {
   readLedger,
   getRecordKey,
+  getNamedRecordKey,
+  normalizeName,
+  isSamePerson,
   getSentRecord,
   hasBeenSentThisYear,
   recordSent,

@@ -8,6 +8,11 @@ const config = require('../config/env');
 const settings = require('./settings');
 const pkg = require('../../package.json');
 
+const crypto = require('crypto');
+
+const DEFAULT_REPO_OWNER = 'mahimapaseda';
+const DEFAULT_REPO_NAME = 'Sussex_wishsync-whatsapp';
+
 let embeddedSecrets = {};
 try {
   embeddedSecrets = require('../config/oauth.secrets');
@@ -50,21 +55,10 @@ function getGitHubConfig() {
     ''
   ).trim();
 
-  const owner = (
-    userSettings.githubRepoOwner ||
-    process.env.GITHUB_REPO_OWNER ||
-    embeddedSecrets.GITHUB_REPO_OWNER ||
-    config.GITHUB_REPO_OWNER ||
-    'mahimapaseda'
-  ).trim();
-
-  const repo = (
-    userSettings.githubRepoName ||
-    process.env.GITHUB_REPO_NAME ||
-    embeddedSecrets.GITHUB_REPO_NAME ||
-    config.GITHUB_REPO_NAME ||
-    'Sussex_wishsync-whatsapp'
-  ).trim();
+  // The update source is fixed in code so a stray settings value or local web page can never redirect
+  // updates to another repository. Only an explicit environment variable (developers/testing) overrides it.
+  const owner = (process.env.GITHUB_REPO_OWNER || config.GITHUB_REPO_OWNER || DEFAULT_REPO_OWNER).trim();
+  const repo = (process.env.GITHUB_REPO_NAME || config.GITHUB_REPO_NAME || DEFAULT_REPO_NAME).trim();
 
   return { token, owner, repo };
 }
@@ -111,6 +105,112 @@ function findInstallerAsset(assets) {
   const anyExe = assets.find(a => /\.exe$/i.test(a.name));
   if (anyExe) return anyExe;
   return assets[0] || null;
+}
+
+/**
+ * Finds the optional "<installer>.sha256" checksum asset published next to the installer.
+ */
+function findChecksumAsset(assets, installerName) {
+  if (!Array.isArray(assets) || !installerName) return null;
+  const wanted = `${installerName}.sha256`.toLowerCase();
+  return assets.find(a => String(a.name || '').toLowerCase() === wanted) || null;
+}
+
+/**
+ * Extracts a SHA-256 hex digest from checksum text ("<hash>  <file>" or a bare hash).
+ */
+function parseChecksumText(text, fileName) {
+  const lines = String(text || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  for (const line of lines) {
+    const match = line.match(/^([a-fA-F0-9]{64})(?:\s+\*?(.+))?$/);
+    if (!match) continue;
+    if (!match[2] || !fileName || path.basename(match[2].trim()).toLowerCase() === String(fileName).toLowerCase()) {
+      return match[1].toLowerCase();
+    }
+  }
+  return null;
+}
+
+function computeSha256(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', chunk => hash.update(chunk));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(hash.digest('hex')));
+  });
+}
+
+/**
+ * Downloads a small text asset (checksum file), following redirects without leaking the GitHub token.
+ */
+function fetchTextAsset(url, token, redirectsLeft = 5) {
+  return new Promise((resolve, reject) => {
+    const headers = { 'User-Agent': 'WishSync-Updater', 'Accept': 'application/octet-stream' };
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+    const client = url.startsWith('https:') ? https : http;
+    const req = client.get(url, { headers }, (res) => {
+      if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
+        res.resume();
+        if (redirectsLeft <= 0) return reject(new Error('Too many redirects while fetching checksum.'));
+        return fetchTextAsset(res.headers.location, null, redirectsLeft - 1).then(resolve, reject);
+      }
+      if (res.statusCode !== 200) {
+        res.resume();
+        return reject(new Error(`Checksum download failed (HTTP ${res.statusCode}).`));
+      }
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', c => { body += c; if (body.length > 65536) req.destroy(new Error('Checksum file too large.')); });
+      res.on('end', () => resolve(body));
+    });
+    req.on('error', reject);
+    req.setTimeout(15000, () => req.destroy(new Error('Checksum download timed out.')));
+  });
+}
+
+/**
+ * Determines the published SHA-256 for an installer: GitHub's asset "digest" first, then a ".sha256" sidecar.
+ * Returns { hash, source } or null when the release publishes no checksum.
+ */
+async function resolveExpectedSha256(asset, token) {
+  if (asset && typeof asset.digest === 'string') {
+    const m = asset.digest.match(/^sha256:([a-fA-F0-9]{64})$/);
+    if (m) return { hash: m[1].toLowerCase(), source: 'github-digest' };
+  }
+  if (asset && asset.checksumAsset) {
+    try {
+      const text = await fetchTextAsset(
+        (token && asset.checksumAsset.apiUrl) ? asset.checksumAsset.apiUrl : (asset.checksumAsset.browserDownloadUrl || asset.checksumAsset.apiUrl),
+        token
+      );
+      const hash = parseChecksumText(text, asset.name);
+      if (hash) return { hash, source: 'sha256-sidecar' };
+      console.warn('[Updater] Checksum file was published but could not be parsed.');
+    } catch (err) {
+      console.warn('[Updater] Could not fetch checksum file:', err.message);
+    }
+  }
+  return null;
+}
+
+/**
+ * Verifies the downloaded installer against the published SHA-256.
+ * A mismatch throws (and the caller must not run the file). A release without any published checksum
+ * is allowed with a warning so older-style releases keep updating.
+ */
+async function verifyInstallerChecksum(filePath, asset, token) {
+  const expected = await resolveExpectedSha256(asset, token);
+  if (!expected) {
+    console.warn('[Updater] No published SHA-256 for this release; installer integrity could not be verified.');
+    return { verified: false, source: null };
+  }
+  const actual = await computeSha256(filePath);
+  if (actual !== expected.hash) {
+    throw new Error('Downloaded installer failed the SHA-256 integrity check and was discarded. Please try again later.');
+  }
+  console.log(`[Updater] Installer SHA-256 verified (${expected.source}).`);
+  return { verified: true, source: expected.source, hash: actual };
 }
 
 /**
@@ -200,7 +300,16 @@ function checkForUpdates(customConfig = {}) {
               size: targetAsset.size,
               apiUrl: targetAsset.url,
               browserDownloadUrl: targetAsset.browser_download_url,
-              contentType: targetAsset.content_type
+              contentType: targetAsset.content_type,
+              digest: targetAsset.digest || null,
+              checksumAsset: (() => {
+                const sidecar = findChecksumAsset(release.assets, targetAsset.name);
+                return sidecar ? {
+                  name: sidecar.name,
+                  apiUrl: sidecar.url,
+                  browserDownloadUrl: sidecar.browser_download_url
+                } : null;
+              })()
             } : null
           };
 
@@ -404,6 +513,13 @@ async function downloadUpdate(onProgress) {
       if (typeof onProgress === 'function') onProgress(prog);
     }, asset.size || 0);
 
+    try {
+      await verifyInstallerChecksum(result.filePath, asset, token);
+    } catch (verifyErr) {
+      try { fs.unlinkSync(result.filePath); } catch (e) {}
+      throw verifyErr;
+    }
+
     updaterState.status = 'READY_TO_INSTALL';
     updaterState.downloadedFilePath = result.filePath;
     updaterState.progress.percent = 100;
@@ -483,5 +599,10 @@ module.exports = {
   downloadUpdate,
   installUpdate,
   cancelDownload,
-  getGitHubConfig
+  getGitHubConfig,
+  findChecksumAsset,
+  parseChecksumText,
+  computeSha256,
+  resolveExpectedSha256,
+  verifyInstallerChecksum
 };

@@ -1,6 +1,13 @@
 const assert = require('assert');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
+
+// Never touch real WishSync data: run against an isolated temporary APPDATA
+if (!process.env.WISHSYNC_TEST_KEEP_APPDATA) {
+  process.env.APPDATA = fs.mkdtempSync(path.join(os.tmpdir(), 'wishsync-test-matcher-'));
+}
+
 const matcher = require('../src/services/birthdayMatcher');
 const ledger = require('../src/services/ledger');
 const googleSheets = require('../src/services/googleSheets');
@@ -436,6 +443,31 @@ console.log('\n[Test 7] Extended DOB Formats, Split Columns & Sheet Fetching:');
 
     console.log('  ✓ Multi-day unscheduled weekday holiday + weekend carryover verified');
     console.log('  ✓ Idempotent restart on same day correctly marks delivered without duplicate pending');
+  }
+
+  // 10. Leap-day birthdays
+  console.log('\n[Test 10] 29 February birthdays in non-leap years:');
+  {
+    assert.strictEqual(matcher.isLeapYear(2024), true);
+    assert.strictEqual(matcher.isLeapYear(2027), false);
+    assert.strictEqual(matcher.isLeapYear(2100), false);
+    assert.strictEqual(matcher.isLeapYear(2000), true);
+    assert.strictEqual(matcher.getCelebrationDay(29, 2, 2027), 28);
+    assert.strictEqual(matcher.getCelebrationDay(29, 2, 2028), 29);
+    assert.strictEqual(matcher.getCelebrationDay(28, 2, 2027), 28);
+
+    const leapStudent = [{ name: 'Leap Student', dob: '29/02/2004', phone: '0779001122', branch: 'College' }];
+    const feb28 = matcher.processStudentRecords(leapStudent, { day: 28, month: 2, year: 2027, dateString: '2027-02-28' });
+    assert.strictEqual(feb28.today.length, 1);
+    assert.strictEqual(feb28.today[0].name, 'Leap Student');
+
+    const feb28Leap = matcher.processStudentRecords(leapStudent, { day: 28, month: 2, year: 2028, dateString: '2028-02-28' });
+    assert.strictEqual(feb28Leap.today.length, 0);
+    const feb29Leap = matcher.processStudentRecords(leapStudent, { day: 29, month: 2, year: 2028, dateString: '2028-02-29' });
+    assert.strictEqual(feb29Leap.today.length, 1);
+
+    assert.strictEqual(matcher.getDaysUntilBirthday(29, 2, 27, 2, 2027), 1);
+    console.log('  ✓ 29 Feb birthday is celebrated on 28 Feb in non-leap years and 29 Feb in leap years');
   }
 
   // Restore original ledger state

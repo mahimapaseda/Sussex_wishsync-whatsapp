@@ -11,8 +11,8 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 
-  <!-- Font Awesome Icons -->
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+  <!-- Font Awesome Icons (bundled locally; rebuilt with `npm run build:assets`) -->
+  <link rel="stylesheet" href="/vendor/fontawesome/css/all.min.css">
 
   <!-- Early Theme Init to avoid flash (Defaults to crisp light desktop look) -->
   <script>
@@ -24,29 +24,6 @@
         document.documentElement.classList.remove('dark');
       }
     })();
-  </script>
-
-  <!-- Tailwind CSS -->
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script>
-    tailwind.config = {
-      darkMode: 'class',
-      theme: {
-        extend: {
-          fontFamily: {
-            sans: ['"Inter"', '"Segoe UI"', 'system-ui', '-apple-system', 'sans-serif'],
-            mono: ['"JetBrains Mono"', 'monospace']
-          },
-          colors: {
-            brand: {
-              DEFAULT: '#1B365D',
-              hover: '#244679',
-              soft: '#EEF2F8'
-            }
-          }
-        }
-      }
-    }
   </script>
 
   <style>
@@ -145,6 +122,10 @@
       background: rgba(107, 114, 128, 0.55);
     }
   </style>
+
+  <!-- Tailwind CSS: compiled locally from tailwind.config.js (run `npm run build:assets` after adding new classes).
+       Must stay AFTER the <style> block above, exactly like the old CDN script injected it, so utilities win. -->
+  <link rel="stylesheet" href="/vendor/tailwind.css">
 </head>
 <body class="min-h-screen antialiased flex flex-col">
 
@@ -680,6 +661,15 @@
                 <input type="number" id="settingMaxDelay" min="2" max="120" value="12" class="app-input w-full rounded-md px-2.5 py-1.5 text-xs text-center tabular-nums">
               </div>
             </div>
+
+            <div class="sm:col-span-2">
+              <label for="settingEarliestSendTime" class="block text-xs font-medium text-[var(--text-secondary)] mb-1">Earliest automatic send time (optional)</label>
+              <div class="flex items-center gap-2">
+                <input type="time" id="settingEarliestSendTime" class="app-input rounded-md px-2.5 py-1.5 text-xs tabular-nums">
+                <button type="button" id="clearEarliestSendTimeBtn" class="btn-neutral px-2.5 py-1.5 rounded-md text-xs font-semibold transition">Clear</button>
+              </div>
+              <p class="text-[11px] text-[var(--text-muted)] mt-1">Leave empty to send as soon as WishSync is ready. Set e.g. 08:30 to hold automatic sending until office hours.</p>
+            </div>
           </div>
         </div>
 
@@ -725,6 +715,20 @@
               </button>
             </div>
             <p class="text-[10px] text-[var(--text-muted)] mt-1">Optional for public releases. Only required if accessing a private repository or if GitHub rate limits unauthenticated requests.</p>
+          </div>
+        </div>
+
+        <!-- 5. Support -->
+        <div class="app-toolbar p-4 rounded-lg border border-[var(--border-hairline)]">
+          <div class="flex items-center justify-between gap-3">
+            <div>
+              <h4 class="text-xs font-bold text-[var(--text-primary)]">Support</h4>
+              <p class="text-[11px] text-[var(--text-muted)]">Download a diagnostics report (version, status, recent log) to send for support. Passwords and tokens are not included.</p>
+            </div>
+            <button id="exportDiagnosticsBtn" type="button" class="btn-neutral px-3 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 transition shrink-0">
+              <i class="fa-solid fa-file-lines text-[11px]"></i>
+              <span>Export diagnostics</span>
+            </button>
           </div>
         </div>
       </div>

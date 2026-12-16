@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Tray, Menu, session, shell } = require('electron');
+const { app, BrowserWindow, Tray, Menu, session, shell, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
 
@@ -47,6 +47,7 @@ global.wishSyncTrayNotify = (title, content) => {
 
 function startBackendServer() {
   try {
+    require('../src/services/logger').install();
     process.env.OPEN_BROWSER_ON_BOOT = 'false'; // prevent duplicate system browser opens
     process.env.STARTUP_BOOT = isStartMinimized ? 'true' : 'false';
     backendModule = require('../src/index.js');
@@ -126,6 +127,54 @@ function createWindow() {
   });
 }
 
+let trayUpdateInProgress = false;
+
+/**
+ * Update path that does not depend on the dashboard page, so a broken UI can never strand a PC on an old version.
+ */
+async function trayCheckAndInstallUpdate() {
+  if (trayUpdateInProgress) return;
+  trayUpdateInProgress = true;
+  try {
+    const updater = require('../src/services/updater');
+    global.wishSyncTrayNotify?.('WishSync Update', 'Checking for updates...');
+    const result = await updater.checkForUpdates();
+
+    if (!result.updateAvailable) {
+      await dialog.showMessageBox({
+        type: 'info',
+        title: 'WishSync',
+        message: `WishSync is up to date (v${result.currentVersion}).`
+      });
+      return;
+    }
+
+    const choice = await dialog.showMessageBox({
+      type: 'question',
+      title: 'WishSync Update',
+      message: `Version ${result.latestVersion} is available (you have v${result.currentVersion}).`,
+      detail: 'WishSync will download the update, close, and start the installer. Your WhatsApp link, Google sign-in, branches and delivery log are kept.',
+      buttons: ['Download and Install', 'Later'],
+      defaultId: 0,
+      cancelId: 1
+    });
+    if (choice.response !== 0) return;
+
+    global.wishSyncTrayNotify?.('WishSync Update', `Downloading version ${result.latestVersion}...`);
+    await updater.downloadUpdate();
+    updater.installUpdate();
+  } catch (err) {
+    await dialog.showMessageBox({
+      type: 'error',
+      title: 'WishSync Update',
+      message: 'Could not complete the update.',
+      detail: err.message
+    });
+  } finally {
+    trayUpdateInProgress = false;
+  }
+}
+
 function createTray() {
   const iconPath = getIconPath();
   if (!iconPath) return;
@@ -155,6 +204,10 @@ function createTray() {
         mainWindow?.webContents.executeJavaScript("document.getElementById('whatsappStatusBtn')?.click();");
       }
     },
+    {
+      label: 'Check for Updates / Install Update',
+      click: () => { trayCheckAndInstallUpdate(); }
+    },
     { type: 'separator' },
     {
       label: 'Launch at Windows Startup',
@@ -166,6 +219,7 @@ function createTray() {
           openAsHidden: true,
           args: ['--hidden']
         });
+        rememberAutoStartChoice(menuItem.checked);
       }
     },
     { type: 'separator' },
@@ -181,17 +235,49 @@ function createTray() {
   tray.on('double-click', () => createWindow());
 }
 
-// Ensure Windows auto-start is registered by default
+function readSettingsService() {
+  try {
+    return require('../src/services/settings');
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * Remembers the user's "Launch at Windows Startup" choice so it is not silently re-enabled on every launch.
+ */
+function rememberAutoStartChoice(enabled) {
+  try {
+    readSettingsService()?.updateSettings({ autoStartConfigured: true, autoStartEnabled: Boolean(enabled) });
+  } catch (err) {
+    console.warn('[Electron] Could not store auto-start preference:', err.message);
+  }
+}
+
+// Windows auto-start is on by default, but an explicit "off" from the tray menu is respected.
+// An installer upgrade removes the startup registry entry, so "on" is re-applied when it is missing.
 function setupAutoStart() {
   try {
-    const settings = app.getLoginItemSettings();
-    if (!settings.openAtLogin) {
+    const loginItem = app.getLoginItemSettings();
+    const stored = readSettingsService()?.loadSettings() || {};
+    const userDisabled = stored.autoStartConfigured === true && stored.autoStartEnabled === false;
+
+    if (userDisabled) {
+      console.log('[Electron] Windows startup is disabled by the user; leaving it off.');
+      return;
+    }
+
+    if (!loginItem.openAtLogin) {
       app.setLoginItemSettings({
         openAtLogin: true,
         openAsHidden: true,
         args: ['--hidden']
       });
       console.log('[Electron] Registered WishSync for automatic Windows boot startup.');
+    }
+
+    if (!stored.autoStartConfigured) {
+      rememberAutoStartChoice(true);
     }
   } catch (err) {
     console.warn('[Electron] Auto-start registration warning:', err.message);

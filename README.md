@@ -2,10 +2,10 @@
   <img src="src/public/sussex-logo.jpg" alt="Sussex College Network Logo" width="84" />
   <h1>WishSync</h1>
   <p><strong>Automated Birthday Dispatch Desktop Software for Google Sheets &amp; WhatsApp</strong></p>
-  <p>Built for the <strong>Sussex College Network</strong> &bull; Lightweight 4GB-RAM Windows Startup Edition (<code>v1.1.5</code>)</p>
+  <p>Built for the <strong>Sussex College Network</strong> &bull; Lightweight 4GB-RAM Windows Startup Edition (<code>v1.3.0</code>)</p>
 
   <p>
-    <img src="https://img.shields.io/badge/Version-1.1.5-1B365D?style=flat-square" alt="Version 1.1.5" />
+    <img src="https://img.shields.io/badge/Version-1.3.0-1B365D?style=flat-square" alt="Version 1.3.0" />
     <img src="https://img.shields.io/badge/Platform-Windows%20Desktop%20%7C%20Electron-0F766E?style=flat-square" alt="Windows Desktop Electron" />
     <img src="https://img.shields.io/badge/RAM%20Target-4GB%20Low--End%20PCs-B45309?style=flat-square" alt="4GB RAM Optimized" />
     <img src="https://img.shields.io/badge/Package-%40mahimapaseda%2Fwishsync-24292F?style=flat-square" alt="GitHub Packages" />
@@ -82,8 +82,8 @@ Designed specifically to run cleanly all day on older 4GB RAM office PCs configu
 
 Download pre-built Windows binaries directly from [**GitHub Releases**](../../releases):
 
-- **Installer**: `WishSync Setup 1.1.5.exe` — Installs or upgrades WishSync while preserving existing client data (`%APPDATA%\WishSync` WhatsApp session, Google Sheets sign-in, branch settings, and delivery log), creates desktop/Start Menu shortcuts, registers the `wishsync://` protocol handler, and enables Windows startup tray launch.
-- **Portable**: `WishSync 1.1.5.exe` — Single-file portable executable with zero installation required.
+- **Installer**: `WishSync Setup <version>.exe` — Installs or upgrades WishSync while preserving existing client data (`%APPDATA%\WishSync` WhatsApp session, Google Sheets sign-in, branch settings, and delivery log), creates desktop/Start Menu shortcuts, registers the `wishsync://` protocol handler, and enables Windows startup tray launch.
+- **Portable**: `WishSync <version>.exe` — Single-file portable executable with zero installation required.
 
 ---
 
@@ -124,7 +124,6 @@ Copy `.env.example` to `.env` if you are supplying custom runtime overrides outs
 ```env
 PORT=3847
 TIMEZONE=Asia/Colombo
-DEFAULT_COUNTRY_CODE=94
 AUTO_SEND_ON_BOOT=true
 AUTO_SEND_DELAY_SECONDS=10
 ```
@@ -173,7 +172,7 @@ npm install @mahimapaseda/wishsync
 │   │   ├── ledger.js             # Duplicate-prevention JSON delivery ledger
 │   │   ├── settings.js           # Settings store & greeting template renderer
 │   │   └── whatsappClient.js     # Low-RAM whatsapp-web.js engine & batch dispatch queue
-│   └── index.js                  # Express API, SSE stream & headless boot orchestrator
+│   └── index.js                  # Express API, scheduler & headless boot orchestrator
 └── test/
     └── test-matcher.js           # Unit tests for date matching & Sri Lankan phone normalization
 ```

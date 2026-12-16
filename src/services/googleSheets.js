@@ -364,6 +364,9 @@ async function fetchBranchStudents(branch, sheetsClientWrapper) {
     }
 
     const exactTitle = matchedSheet.properties.title;
+    const tabFallbackWarning = normalizeHeader(exactTitle) !== normRequested
+      ? `Sheet tab "${requestedSheet}" was not found; using "${exactTitle}" instead.`
+      : null;
 
     // 2. Fetch all columns/rows across the entire matched tab (including columns past Z).
     // Fetch both formatted strings (phones/names/headers) and unformatted serial dates (unambiguous real Sheet Date cells).
@@ -397,6 +400,18 @@ async function fetchBranchStudents(branch, sheetsClientWrapper) {
     const dataStartIdx = mapping.headerRowIdx + 1;
     const dataRows = rows.slice(dataStartIdx);
     const columnDateOrder = inferColumnDateOrder(rows, dataStartIdx, mapping.dobIdx);
+
+    // Header detection warnings: a renamed/missing column would otherwise silently produce zero birthdays
+    const warnings = [];
+    if (tabFallbackWarning) warnings.push(tabFallbackWarning);
+    if (mapping.nameIdx === -1) warnings.push('Student name column was not found.');
+    if (mapping.phoneIdx === -1) warnings.push('WhatsApp / phone column was not found.');
+    if (mapping.dobIdx === -1 && (mapping.dayIdx === -1 || mapping.monthIdx === -1)) {
+      warnings.push('Date of birth column was not found.');
+    }
+    if (warnings.length > 0) {
+      console.warn(`[GoogleSheets] Branch "${branch.name}" (${exactTitle}): ${warnings.join(' ')} Check the header row of the sheet.`);
+    }
 
     const students = [];
     dataRows.forEach((row, index) => {
@@ -458,6 +473,7 @@ async function fetchBranchStudents(branch, sheetsClientWrapper) {
       sheetTitle: exactTitle,
       status: 'CONNECTED',
       count: students.length,
+      warnings,
       students
     };
   } catch (err) {
@@ -557,7 +573,8 @@ async function fetchStudentsFromSheet(forceRefresh = false) {
         status: report.status,
         count: report.count || 0,
         sheetTitle: report.sheetTitle || 'N/A',
-        error: report.error || null
+        error: report.error || null,
+        warnings: report.warnings || []
       });
 
       if (report.students && report.students.length > 0) {
@@ -579,6 +596,13 @@ async function fetchStudentsFromSheet(forceRefresh = false) {
         || 'Google sign-in expired. Open Settings and sign in again.';
     } else {
       message = branchesReport.find(r => r.error)?.error || message;
+    }
+
+    const headerWarnings = branchesReport
+      .filter(r => r.warnings && r.warnings.length > 0)
+      .map(r => `${r.name}: ${r.warnings.join(' ')}`);
+    if (overallStatus === 'CONNECTED' && headerWarnings.length > 0) {
+      message += ` Sheet check - ${headerWarnings.join(' | ')}`;
     }
 
     const result = {

@@ -99,7 +99,18 @@ function getSystemChromePath() {
 /**
  * Returns random delay in milliseconds between min and max.
  */
-function getRandomDelay(min = config.MIN_DISPATCH_DELAY_MS, max = config.MAX_DISPATCH_DELAY_MS) {
+function getRandomDelay(min, max) {
+  if (min === undefined || max === undefined) {
+    let saved = {};
+    try { saved = settings.loadSettings(); } catch (e) {}
+    const toMs = (value, fallback) => {
+      const n = parseInt(value, 10);
+      return Number.isFinite(n) && n >= 0 ? n : fallback;
+    };
+    if (min === undefined) min = toMs(saved.minDispatchDelayMs, config.MIN_DISPATCH_DELAY_MS);
+    if (max === undefined) max = toMs(saved.maxDispatchDelayMs, config.MAX_DISPATCH_DELAY_MS);
+  }
+  if (max < min) max = min;
   return Math.floor(Math.random() * (max - min + 1)) + min;
 }
 
@@ -656,6 +667,16 @@ async function dispatchWishMessage(targetClient, chatId, message, mediaPayload) 
 /**
  * Dispatches a message to a single student via whatsapp-web.js.
  */
+/**
+ * Failures that retrying later cannot fix (bad number / number not on WhatsApp).
+ */
+function isRetryableFailure(errorMessage) {
+  const text = String(errorMessage || '');
+  if (/invalid phone number/i.test(text)) return false;
+  if (/not registered on whatsapp|not a whatsapp user|is not registered/i.test(text)) return false;
+  return true;
+}
+
 async function sendWishToStudent(student, template = config.DEFAULT_TEMPLATE, force = false) {
   const today = matcher.getCurrentDateInTimezone();
   const phone = student.phone;
@@ -688,7 +709,7 @@ async function sendWishToStudent(student, template = config.DEFAULT_TEMPLATE, fo
   }
 
   // Deduplication check (unless force is requested, e.g. manual/resend dispatch)
-  if (!force && ledger.hasBeenSentThisYear(phone, ledgerYear)) {
+  if (!force && ledger.hasBeenSentThisYear(phone, ledgerYear, student.name)) {
     console.log(`[WhatsApp] Skip: Wish already sent to ${student.name} (${phone}) for ${ledgerYear}`);
     return {
       success: true,
@@ -819,10 +840,15 @@ async function dispatchBatch(students, template = config.DEFAULT_TEMPLATE, onPro
     isDispatching = false;
   }
 
-  // Update lastRunDate in ledger after messages are successfully dispatched
-  if (results.successful > 0 || (results.total > 0 && results.failed === 0)) {
+  // Advance lastRunDate only when nothing is left to retry. A temporary failure (network drop, WhatsApp not ready)
+  // keeps the date back so the missed-day carry-over offers those students again; students whose number is
+  // invalid / not on WhatsApp can never succeed, so they do not hold the date back.
+  const retryableFailures = results.details.filter(d => d.status === 'FAILED' && isRetryableFailure(d.error)).length;
+  if (results.total > 0 && retryableFailures === 0) {
     const today = matcher.getCurrentDateInTimezone();
     ledger.setLastRunDate(today.dateString);
+  } else if (retryableFailures > 0) {
+    console.warn(`[WhatsApp] ${retryableFailures} wish(es) failed with a retryable error; lastRunDate not advanced so they are offered again.`);
   }
 
   return results;
@@ -921,6 +947,8 @@ async function shutdown() {
 }
 
 module.exports = {
+  isRetryableFailure,
+  getRandomDelay,
   initializeWhatsAppClient,
   getStatus,
   sendWishToStudent,

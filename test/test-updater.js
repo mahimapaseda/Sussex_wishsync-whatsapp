@@ -3,6 +3,9 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+if (!process.env.WISHSYNC_TEST_KEEP_APPDATA) {
+  process.env.APPDATA = fs.mkdtempSync(path.join(os.tmpdir(), 'wishsync-test-updater-'));
+}
 const updater = require('../src/services/updater');
 
 console.log('--- WishSync Auto-Updater Unit Tests ---');
@@ -143,6 +146,70 @@ console.log('6. Testing Private Asset Download with S3 HTTP 302 Redirect...');
   } finally {
     testServer.close();
     try { fs.unlinkSync(tempFilePath); } catch (e) {}
+  }
+
+  // 6b. Installer checksum verification
+  console.log('6b. Testing installer SHA-256 verification...');
+  {
+    const crypto = require('crypto');
+    const filePath = path.join(os.tmpdir(), `test-wishsync-checksum-${Date.now()}.exe`);
+    fs.writeFileSync(filePath, testPayload);
+    const goodHash = crypto.createHash('sha256').update(testPayload).digest('hex');
+
+    assert.strictEqual(await updater.computeSha256(filePath), goodHash);
+    assert.strictEqual(updater.parseChecksumText(`${goodHash}  WishSync Setup 1.0.0.exe\n`, 'WishSync Setup 1.0.0.exe'), goodHash);
+    assert.strictEqual(updater.parseChecksumText(`${goodHash}\n`, 'x.exe'), goodHash);
+    assert.strictEqual(updater.parseChecksumText(`${goodHash}  other.exe\n`, 'x.exe'), null);
+    assert.strictEqual(updater.parseChecksumText('not a hash', 'x.exe'), null);
+
+    const okResult = await updater.verifyInstallerChecksum(filePath, { name: 'x.exe', digest: `sha256:${goodHash}` }, '');
+    assert.strictEqual(okResult.verified, true);
+
+    await assert.rejects(
+      updater.verifyInstallerChecksum(filePath, { name: 'x.exe', digest: `sha256:${'0'.repeat(64)}` }, ''),
+      /integrity check/
+    );
+
+    const noneResult = await updater.verifyInstallerChecksum(filePath, { name: 'x.exe' }, '');
+    assert.strictEqual(noneResult.verified, false, 'A release without a checksum is allowed with a warning');
+
+    // Sidecar checksum served over HTTP
+    const sidecarServer = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end(`${goodHash}  x.exe\n`);
+    });
+    await new Promise(resolve => sidecarServer.listen(0, '127.0.0.1', resolve));
+    try {
+      const sidecarUrl = `http://127.0.0.1:${sidecarServer.address().port}/x.exe.sha256`;
+      const viaSidecar = await updater.verifyInstallerChecksum(filePath, {
+        name: 'x.exe',
+        checksumAsset: { name: 'x.exe.sha256', browserDownloadUrl: sidecarUrl }
+      }, '');
+      assert.strictEqual(viaSidecar.verified, true);
+      assert.strictEqual(viaSidecar.source, 'sha256-sidecar');
+    } finally {
+      sidecarServer.close();
+    }
+
+    assert.ok(updater.findChecksumAsset([{ name: 'WishSync Setup 1.0.0.exe.sha256' }], 'WishSync Setup 1.0.0.exe'));
+    fs.unlinkSync(filePath);
+    console.log('   OK: matching, mismatching, missing and sidecar checksums behave as designed.');
+  }
+
+  // 6c. Update source cannot be redirected through settings
+  console.log('6c. Testing fixed update repository...');
+  {
+    const settingsService = require('../src/services/settings');
+    const original = settingsService.loadSettings;
+    settingsService.loadSettings = () => ({ ...original(), githubRepoOwner: 'attacker', githubRepoName: 'evil-repo' });
+    try {
+      const cfg = updater.getGitHubConfig();
+      assert.notStrictEqual(cfg.owner, 'attacker');
+      assert.notStrictEqual(cfg.repo, 'evil-repo');
+    } finally {
+      settingsService.loadSettings = original;
+    }
+    console.log('   OK: settings.json values cannot change the update repository.');
   }
 
   // 7. Status Machine Initial State

@@ -837,7 +837,8 @@ function cancelCountdown() {
 
 async function clearSentLogEntry(phone, year, name = 'this student') {
   try {
-    const res = await fetch(`/api/ledger/${encodeURIComponent(phone)}/${encodeURIComponent(year)}`, {
+    const nameQuery = name && name !== 'this student' ? `?name=${encodeURIComponent(name)}` : '';
+    const res = await fetch(`/api/ledger/${encodeURIComponent(phone)}/${encodeURIComponent(year)}${nameQuery}`, {
       method: 'DELETE'
     }).then(r => r.json());
     if (res.success) {
@@ -1231,9 +1232,8 @@ async function loadSettingsIntoModal() {
       settingCountdownSeconds.value = s.autoSendDelaySeconds || 10;
       settingMinDelay.value = Math.round((s.minDispatchDelayMs || 5000) / 1000);
       settingMaxDelay.value = Math.round((s.maxDispatchDelayMs || 12000) / 1000);
-      if (settingGithubToken) {
-        settingGithubToken.value = s.githubToken || '';
-      }
+      const earliestSendTimeEl = document.getElementById('settingEarliestSendTime');
+      if (earliestSendTimeEl) earliestSendTimeEl.value = s.earliestSendTime || '';
       if (updaterCurrentVerDisplay) {
         updaterCurrentVerDisplay.textContent = 'v' + (currentStatus?.version || '1.2.3');
       }
@@ -1297,7 +1297,7 @@ async function saveSettingsFromModal() {
       autoSendDelaySeconds: countdown,
       minDispatchDelayMs: minDelay,
       maxDispatchDelayMs: maxDelay,
-      githubToken: settingGithubToken ? settingGithubToken.value.trim() : ''
+      earliestSendTime: (document.getElementById('settingEarliestSendTime') || { value: '' }).value || ''
     };
 
     const res = await fetch('/api/settings', {
@@ -2033,7 +2033,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Google Sign-In OAuth Listeners
   window.addEventListener('message', (event) => {
-    if (event.data && event.data.type === 'GOOGLE_AUTH_SUCCESS') {
+    if (event.origin === window.location.origin && event.data && event.data.type === 'GOOGLE_AUTH_SUCCESS') {
       showToast(`Google account connected (${event.data.email}).`, 'success');
       loadSettingsIntoModal();
       fetchAllState();
@@ -2222,6 +2222,37 @@ document.addEventListener('DOMContentLoaded', () => {
   if (closeUpdateModalBtn) closeUpdateModalBtn.addEventListener('click', closeUpdateModal);
   if (laterUpdateBtn) laterUpdateBtn.addEventListener('click', closeUpdateModal);
   if (checkUpdateBtn) checkUpdateBtn.addEventListener('click', () => checkForUpdatesManual(true));
+  const clearEarliestSendTimeBtnEl = document.getElementById('clearEarliestSendTimeBtn');
+  if (clearEarliestSendTimeBtnEl) {
+    clearEarliestSendTimeBtnEl.addEventListener('click', () => {
+      const input = document.getElementById('settingEarliestSendTime');
+      if (input) input.value = '';
+    });
+  }
+  const exportDiagnosticsBtnEl = document.getElementById('exportDiagnosticsBtn');
+  if (exportDiagnosticsBtnEl) {
+    exportDiagnosticsBtnEl.addEventListener('click', async () => {
+      exportDiagnosticsBtnEl.disabled = true;
+      try {
+        const response = await fetch('/api/diagnostics?download=1');
+        if (!response.ok) throw new Error('Server returned ' + response.status);
+        const blob = await response.blob();
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = 'wishsync-diagnostics-' + new Date().toISOString().slice(0, 10) + '.txt';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+        showToast('Diagnostics report downloaded.', 'success');
+      } catch (err) {
+        showToast('Could not export diagnostics: ' + err.message, 'error');
+      } finally {
+        exportDiagnosticsBtnEl.disabled = false;
+      }
+    });
+  }
   if (forceReinstallBtn) forceReinstallBtn.addEventListener('click', () => openUpdateModal(true));
   if (startUpdateBtn) startUpdateBtn.addEventListener('click', startDownloadUpdate);
   if (installUpdateBtn) installUpdateBtn.addEventListener('click', triggerInstallUpdate);

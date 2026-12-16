@@ -87,6 +87,10 @@ module.exports = {
   SENT_LOG_PATH,
   SAMPLE_CSV_PATH,
   PORT: parseInt(process.env.PORT, 10) || 3847,
+  // The dashboard server only listens on this PC by default. Set HOST=0.0.0.0 to expose it on the network.
+  HOST: process.env.HOST || '127.0.0.1',
+  // Used by the release smoke test: serves the dashboard without WhatsApp, scheduler or updater activity.
+  SAFE_MODE: process.env.WISHSYNC_SAFE_MODE === 'true',
   TIMEZONE: process.env.TIMEZONE || 'Asia/Colombo',
   OPEN_BROWSER_ON_BOOT: process.env.OPEN_BROWSER_ON_BOOT !== 'false',
   SPREADSHEET_ID: process.env.SPREADSHEET_ID || '',

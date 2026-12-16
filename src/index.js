@@ -1,8 +1,10 @@
 const express = require('express');
-const cors = require('cors');
 const path = require('path');
 const open = require('open');
 const config = require('./config/env');
+const logger = require('./services/logger');
+logger.install();
+const backup = require('./services/backup');
 const googleSheets = require('./services/googleSheets');
 const googleAuth = require('./services/googleAuth');
 const birthdayMatcher = require('./services/birthdayMatcher');
@@ -15,20 +17,58 @@ const pkg = require('../package.json');
 
 // Catch any unhandled Puppeteer navigation/disconnection rejections without crashing server
 process.on('unhandledRejection', (reason) => {
-  console.warn('[Process] Handled unhandled rejection:', reason?.message || reason);
+  console.error('[Process] Handled unhandled rejection:', reason?.stack || reason?.message || reason);
 });
 process.on('uncaughtException', (err) => {
-  console.warn('[Process] Handled uncaught exception:', err?.message || err);
+  // Logged with a stack trace for support; the app keeps running as before
+  console.error('[Process] Handled uncaught exception:', err?.stack || err?.message || err);
 });
 
+// Daily safety copies of settings / delivery history / Google token (kept 14 days)
+backup.backupNow();
+// Encrypt the Google sign-in token at rest (Electron/Windows only; the pre-migration copy is backed up first)
+googleAuth.migrateTokenStorage();
+const backupInterval = setInterval(() => backup.backupNow(), 6 * 60 * 60 * 1000);
+if (typeof backupInterval.unref === 'function') backupInterval.unref();
+
 const app = express();
-app.use(cors());
+
+// The dashboard API is for this PC only: the server is bound to the loopback interface (see app.listen)
+// and every /api and /auth request must come from this PC's own origin. This blocks other websites open in
+// the user's browser (CSRF) and DNS-rebinding attacks from controlling WishSync.
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
+const lanAccessEnabled = !LOOPBACK_HOSTS.has(String(config.HOST).toLowerCase());
+const allowedHostHeaders = new Set([
+  `localhost:${config.PORT}`,
+  `127.0.0.1:${config.PORT}`,
+  `[::1]:${config.PORT}`
+]);
+
+function localOriginGuard(req, res, next) {
+  if (lanAccessEnabled) return next(); // explicit opt-in via HOST env var
+  const hostHeader = String(req.headers.host || '').toLowerCase();
+  if (!allowedHostHeaders.has(hostHeader)) {
+    return res.status(403).json({ success: false, error: 'Forbidden: unexpected Host header.' });
+  }
+  const origin = req.headers.origin;
+  if (origin !== undefined) {
+    let originHost = '';
+    try { originHost = new URL(origin).host.toLowerCase(); } catch (e) {}
+    if (!allowedHostHeaders.has(originHost)) {
+      return res.status(403).json({ success: false, error: 'Forbidden: cross-site request blocked.' });
+    }
+  }
+  next();
+}
+
+app.use(['/api', '/auth'], localOriginGuard);
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
 app.use('/assets', express.static(path.join(config.DATA_DIR, 'assets')));
 app.get('/favicon.ico', (req, res) => res.status(204).end());
 
 let autoSendBootTriggered = false;
+let pendingDispatchDate = null; // date (YYYY-MM-DD) whose automatic check is still waiting to run
 let isShuttingDown = false;
 let initTimer = null;
 let schedulerInterval = null;
@@ -85,11 +125,13 @@ app.get('/api/birthdays', async (req, res) => {
       branchId: r.branchId || null,
       dateSent: r.dateSent
     }));
+    // Counted per student (phone + name) so siblings sharing one phone number are not merged
+    const deliveredKey = (phone, name) => `${phone}|${ledger.normalizeName(name)}`;
     const deliveredPhones = new Set(
-      processed.today.filter(s => s.status === 'SENT_TODAY' && s.phone).map(s => s.phone)
+      processed.today.filter(s => s.status === 'SENT_TODAY' && s.phone).map(s => deliveredKey(s.phone, s.name))
     );
     sentTodayLedger.forEach(r => {
-      if (r.phone) deliveredPhones.add(r.phone);
+      if (r.phone) deliveredPhones.add(deliveredKey(r.phone, r.name));
     });
 
     res.json({
@@ -134,7 +176,8 @@ app.get('/api/ledger', (req, res) => {
 // 3a. Clear a single sent ledger record (allows re-queuing as Pending)
 app.delete('/api/ledger/:phone/:year', (req, res) => {
   try {
-    const cleared = ledger.clearSentRecord(req.params.phone, req.params.year);
+    const studentName = typeof req.query.name === 'string' ? req.query.name : undefined;
+    const cleared = ledger.clearSentRecord(req.params.phone, req.params.year, studentName);
     if (!cleared) {
       return res.status(404).json({ success: false, error: 'Record not found in delivery log.' });
     }
@@ -199,17 +242,113 @@ app.get('/api/reports/excel', async (req, res) => {
 });
 
 // 4. Settings & Message Template API (Persistent via settings.json)
+const SECRET_SETTING_KEYS = ['githubToken', 'googleClientSecret', 'credentialsJsonContent'];
+// Update source can never be changed from the dashboard API
+const LOCKED_SETTING_KEYS = ['githubToken', 'githubRepoOwner', 'githubRepoName'];
+
+function sanitizeSettingsForClient(current) {
+  const safe = { ...current };
+  SECRET_SETTING_KEYS.forEach(k => {
+    if (safe[k]) safe[k] = '';
+  });
+  return safe;
+}
+
 app.get('/api/settings', (req, res) => {
   const current = settings.loadSettings();
-  res.json({ success: true, settings: current });
+  res.json({ success: true, settings: sanitizeSettingsForClient(current) });
 });
 
 app.post('/api/settings', (req, res) => {
   try {
-    const updated = settings.updateSettings(req.body);
-    res.json({ success: true, settings: updated });
+    const body = { ...(req.body || {}) };
+    LOCKED_SETTING_KEYS.forEach(k => { delete body[k]; });
+    const updated = settings.updateSettings(body);
+    res.json({ success: true, settings: sanitizeSettingsForClient(updated) });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+// 4-Diagnostics. Plain-text support report (secrets redacted, phone numbers masked)
+app.get('/api/diagnostics', async (req, res) => {
+  try {
+    const lines = [];
+    const add = (text = '') => lines.push(text);
+    const redact = (obj) => {
+      const copy = { ...obj };
+      ['googleClientSecret', 'githubToken', 'credentialsJsonContent'].forEach(k => {
+        if (copy[k]) copy[k] = '[set]';
+      });
+      return copy;
+    };
+
+    add('WishSync diagnostics');
+    add(`Generated: ${new Date().toISOString()}`);
+    add(`Version: ${pkg.version}`);
+    add(`Platform: ${process.platform} ${process.arch}, Node ${process.version}, Electron ${process.versions.electron || 'n/a'}`);
+    add(`Timezone: ${config.TIMEZONE}`);
+    add(`Data folder: ${config.DATA_DIR}`);
+    add(`Safe mode: ${config.SAFE_MODE}`);
+    add();
+
+    const userSettings = settings.loadSettings();
+    add('== WhatsApp ==');
+    add(JSON.stringify(whatsappClient.getStatus(), null, 2));
+    add();
+
+    add('== Google Sheets ==');
+    try {
+      const test = await googleSheets.testGoogleSheetsConnection();
+      add(JSON.stringify({
+        success: test.success,
+        message: test.message,
+        authType: test.authType,
+        status: test.status,
+        studentCount: test.count,
+        branchesReport: (test.branchesReport || []).map(b => ({
+          name: b.name,
+          status: b.status,
+          studentCount: b.count,
+          sheetTitle: b.sheetTitle,
+          error: b.error,
+          warnings: b.warnings
+        }))
+      }, null, 2));
+    } catch (err) {
+      add(`Could not test Google Sheets: ${err.message}`);
+    }
+    add();
+
+    add('== Delivery history ==');
+    const sent = ledger.getAllSentRecords();
+    const failed = ledger.getFailedRecords ? ledger.getFailedRecords() : [];
+    add(`Sent records: ${sent.length}`);
+    add(`Failure records: ${failed.length}`);
+    add(`lastRunDate: ${ledger.getLastRunDate()}`);
+    add();
+
+    add('== Settings (secrets redacted) ==');
+    const safeSettings = redact(userSettings);
+    safeSettings.branches = (userSettings.branches || []).map(b => ({ name: b.name, active: b.active !== false }));
+    add(JSON.stringify(safeSettings, null, 2));
+    add();
+
+    add('== Backups ==');
+    add(`Available backup days: ${backup.listBackupDays().join(', ') || 'none'}`);
+    add();
+
+    add('== Recent log (last 300 lines) ==');
+    logger.readRecentLines(300).forEach(l => add(l));
+
+    const text = lines.join('\n');
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    if (req.query.download === '1') {
+      res.setHeader('Content-Disposition', `attachment; filename="wishsync-diagnostics-${new Date().toISOString().slice(0, 10)}.txt"`);
+    }
+    res.send(text);
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
   }
 });
 
@@ -296,6 +435,25 @@ app.post('/api/whatsapp/reset', async (req, res) => {
   }
 });
 
+function escapeHtml(value) {
+  return String(value === undefined || value === null ? '' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+// Safe JSON string literal for embedding inside an inline <script>
+function jsString(value) {
+  return JSON.stringify(String(value === undefined || value === null ? '' : value))
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
 // 4c. Google OAuth 2.0 (Sign in with Google) Endpoints
 app.get('/auth/google', (req, res) => {
   try {
@@ -306,7 +464,7 @@ app.get('/auth/google', (req, res) => {
       <html>
         <body style="font-family: sans-serif; background: #0f172a; color: #fff; padding: 40px; text-align: center;">
           <h2 style="color: #f87171;">Google Sign-In Configuration Required</h2>
-          <p>${err.message}</p>
+          <p>${escapeHtml(err.message)}</p>
           <p style="margin-top: 20px;"><a href="/#settings" style="color: #1B365D; text-decoration: none; border: 1px solid #CBD5E1; padding: 8px 16px; border-radius: 6px; font-weight: 600;">Back to WishSync Settings</a></p>
         </body>
       </html>
@@ -317,9 +475,11 @@ app.get('/auth/google', (req, res) => {
 app.get('/auth/google/callback', async (req, res) => {
   const { code, error } = req.query;
   if (error) {
-    return res.status(400).send(`Google Login Failed: ${error}`);
+    res.type('text/plain');
+    return res.status(400).send(`Google Login Failed: ${String(error)}`);
   }
-  if (!code) {
+  if (!code || typeof code !== 'string') {
+    res.type('text/plain');
     return res.status(400).send('Authorization code missing.');
   }
 
@@ -335,7 +495,7 @@ app.get('/auth/google/callback', async (req, res) => {
           <body style="font-family: 'Segoe UI', system-ui, sans-serif; background: #F4F5F7; color: #111827; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0;">
             <div style="background: #FFFFFF; border: 1px solid #FECACA; border-radius: 10px; padding: 32px; max-width: 460px; text-align: center; box-shadow: 0 4px 12px rgba(0,0,0,0.06);">
               <h2 style="margin: 0 0 10px 0; color: #B91C1C; font-size: 18px;">Google Sheets Permission Not Checked</h2>
-              <p style="font-size: 13px; color: #374151; line-height: 1.5;">You signed in as <strong>${result.email}</strong>, but did not tick the <strong>"See all your Google Spreadsheets"</strong> permission checkbox on the Google consent screen.</p>
+              <p style="font-size: 13px; color: #374151; line-height: 1.5;">You signed in as <strong>${escapeHtml(result.email)}</strong>, but did not tick the <strong>"See all your Google Spreadsheets"</strong> permission checkbox on the Google consent screen.</p>
               <p style="font-size: 13px; color: #374151; line-height: 1.5; margin-top: 8px;">Please click the button below and make sure <strong>all permission checkboxes are ticked</strong> before continuing.</p>
               <a href="/auth/google" style="display: inline-block; margin-top: 18px; background: #1B365D; color: #FFFFFF; padding: 10px 20px; border-radius: 6px; text-decoration: none; font-size: 13px; font-weight: 600;">Sign in Again &amp; Grant Permission</a>
             </div>
@@ -366,7 +526,7 @@ app.get('/auth/google/callback', async (req, res) => {
           <div class="card">
             <div class="icon">✓</div>
             <h2>Google Account Connected</h2>
-            <div><span class="email-badge">${result.email}</span></div>
+            <div><span class="email-badge">${escapeHtml(result.email)}</span></div>
             <p>Your Google account is now authorized. Returning you to the WishSync application.</p>
             <a href="wishsync://auth-success" class="btn" id="openAppBtn" onclick="returnToApp()">Open WishSync</a>
             <div class="countdown" id="cd">Switching back to WishSync automatically...</div>
@@ -378,7 +538,7 @@ app.get('/auth/google/callback', async (req, res) => {
               // If opened via window.open, notify and close
               if (window.opener) {
                 try {
-                  window.opener.postMessage({ type: 'GOOGLE_AUTH_SUCCESS', email: '${result.email}' }, '*');
+                  window.opener.postMessage({ type: 'GOOGLE_AUTH_SUCCESS', email: ${jsString(result.email)} }, window.location.origin);
                   window.opener.location.reload();
                 } catch (e) {}
                 setTimeout(() => window.close(), 600);
@@ -392,6 +552,7 @@ app.get('/auth/google/callback', async (req, res) => {
       </html>
     `);
   } catch (err) {
+    res.type('text/plain');
     res.status(500).send(`Error completing Google Sign-In: ${err.message}`);
   }
 });
@@ -608,6 +769,13 @@ async function runHeadlessBootAutoDispatch() {
       await sleep(delaySec * 1000);
       if (autoSendBootTriggered || isShuttingDown) return;
 
+      // Optional "earliest send time": hand the day over to the scheduler, which sends once the time is reached
+      if (!birthdayMatcher.isAfterEarliestSendTime(userSettings.earliestSendTime)) {
+        pendingDispatchDate = birthdayMatcher.getCurrentDateInTimezone().dateString;
+        console.log(`[Startup] Earliest send time ${userSettings.earliestSendTime} not reached; automatic dispatch deferred.`);
+        return;
+      }
+
       try {
         const sheetData = await googleSheets.fetchStudentsFromSheet(true);
         const processed = birthdayMatcher.processStudentRecords(sheetData.students, {
@@ -639,7 +807,7 @@ async function runHeadlessBootAutoDispatch() {
 }
 
 // 8. Launch Server and Orchestrate Startup
-const server = app.listen(config.PORT, async () => {
+const server = app.listen(config.PORT, config.HOST, async () => {
   const url = `http://localhost:${config.PORT}`;
   console.log(`=======================================================`);
   console.log(`  WishSync is running`);
@@ -655,7 +823,7 @@ const server = app.listen(config.PORT, async () => {
   }
 
   initTimer = setTimeout(() => {
-    if (isShuttingDown) return;
+    if (isShuttingDown || config.SAFE_MODE) return;
     try {
       whatsappClient.initializeWhatsAppClient();
       if (isStartupBoot) {
@@ -670,17 +838,30 @@ const server = app.listen(config.PORT, async () => {
 
   // Periodic Midnight / Date-Change Scheduler (runs every 15 minutes)
   let lastCheckedDate = birthdayMatcher.getCurrentDateInTimezone().dateString;
+  let schedulerBusy = false;
   schedulerInterval = setInterval(async () => {
-    if (isShuttingDown) return;
+    if (isShuttingDown || config.SAFE_MODE || schedulerBusy) return;
+    schedulerBusy = true;
     try {
       const currentDate = birthdayMatcher.getCurrentDateInTimezone().dateString;
       if (currentDate !== lastCheckedDate) {
         console.log(`[Scheduler] Midnight rollover detected! New date: ${currentDate} (was ${lastCheckedDate})`);
         lastCheckedDate = currentDate;
         autoSendBootTriggered = false; // Allow new day's auto-send
+        pendingDispatchDate = currentDate;
+      }
 
+      if (pendingDispatchDate) {
         const userSettings = settings.loadSettings();
-        if (userSettings.autoSendOnBoot) {
+        if (!userSettings.autoSendOnBoot) {
+          pendingDispatchDate = null;
+        } else if (!birthdayMatcher.isAfterEarliestSendTime(userSettings.earliestSendTime)) {
+          // Optional "earliest send time" not reached yet: keep the day pending and check again next tick
+        } else if (whatsappClient.getStatus().status !== 'READY') {
+          console.log('[Scheduler] WhatsApp is not ready yet; will retry the daily check on the next tick.');
+        } else {
+          const dispatchDate = pendingDispatchDate;
+          pendingDispatchDate = null;
           console.log('[Scheduler] Automatically checking birthdays for the new day...');
           const sheetData = await googleSheets.fetchStudentsFromSheet();
           const processed = birthdayMatcher.processStudentRecords(sheetData.students, {
@@ -695,18 +876,20 @@ const server = app.listen(config.PORT, async () => {
               console.error('[Scheduler] Auto-dispatch error:', e.message);
             });
           } else {
-            ledger.setLastRunDate(currentDate);
+            ledger.setLastRunDate(dispatchDate);
           }
         }
       }
     } catch (schedErr) {
       console.error('[Scheduler] Error during periodic date check:', schedErr.message);
+    } finally {
+      schedulerBusy = false;
     }
   }, 15 * 60 * 1000);
 
   // Background Auto-Updater check (non-blocking, delayed 6s to allow system to stabilize)
   setTimeout(() => {
-    if (isShuttingDown) return;
+    if (isShuttingDown || config.SAFE_MODE) return;
     updater.checkForUpdates().catch(err => {
       console.warn('[Updater] Background startup update check notice:', err.message);
     });

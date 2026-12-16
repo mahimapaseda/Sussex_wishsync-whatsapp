@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const config = require('../config/env');
+const backup = require('./backup');
 
 let embeddedSecrets = {};
 try {
@@ -39,6 +40,7 @@ const DEFAULT_SETTINGS = {
   autoSendDelaySeconds: config.AUTO_SEND_DELAY_SECONDS,
   minDispatchDelayMs: config.MIN_DISPATCH_DELAY_MS,
   maxDispatchDelayMs: config.MAX_DISPATCH_DELAY_MS,
+  earliestSendTime: '', // optional "HH:MM" (office time); empty = send as soon as WishSync is ready (default)
   branches: [],
   credentialsConfigured: fs.existsSync(config.GOOGLE_CREDENTIALS_PATH),
   googleClientId: process.env.GOOGLE_CLIENT_ID || embeddedSecrets.GOOGLE_CLIENT_ID || '416444086943-8nn0b15koet1mqacjgv23p5dojbe8p6u.apps.googleusercontent.com',
@@ -52,6 +54,31 @@ const DEFAULT_SETTINGS = {
 };
 
 /**
+ * A damaged settings.json must not silently reset branches/templates. Keep the bad file aside
+ * and restore the newest valid backup (falls back to defaults only when none exists).
+ */
+function recoverCorruptSettings(parseErr) {
+  console.error('[Settings] settings.json is damaged:', parseErr.message);
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  try {
+    fs.renameSync(SETTINGS_PATH, path.join(path.dirname(SETTINGS_PATH), `settings.corrupt-${stamp}.json`));
+  } catch (e) {}
+
+  const backupPath = backup.getLatestBackup('settings.json');
+  if (backupPath) {
+    try {
+      const restored = JSON.parse(fs.readFileSync(backupPath, 'utf8'));
+      fs.copyFileSync(backupPath, SETTINGS_PATH);
+      console.warn(`[Settings] Restored settings from backup: ${backupPath}`);
+      return restored;
+    } catch (e) {
+      console.error('[Settings] Backup restore failed:', e.message);
+    }
+  }
+  return {};
+}
+
+/**
  * Loads persistent settings from disk.
  */
 function loadSettings() {
@@ -60,8 +87,12 @@ function loadSettings() {
       fs.writeFileSync(SETTINGS_PATH, JSON.stringify(DEFAULT_SETTINGS, null, 2), 'utf8');
       return { ...DEFAULT_SETTINGS };
     }
-    const raw = fs.readFileSync(SETTINGS_PATH, 'utf8');
-    const parsed = JSON.parse(raw);
+    let parsed;
+    try {
+      parsed = JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf8'));
+    } catch (parseErr) {
+      parsed = recoverCorruptSettings(parseErr);
+    }
     const combined = { ...DEFAULT_SETTINGS, ...parsed };
 
     if (parsed.carryOverMissedBirthdays !== undefined) {
@@ -143,6 +174,13 @@ function updateSettings(newSettings) {
     }
     if (newSettings.maxDispatchDelayMs !== undefined) {
       updated.maxDispatchDelayMs = parseInt(newSettings.maxDispatchDelayMs, 10) || 12000;
+    }
+    if (newSettings.earliestSendTime !== undefined) {
+      const value = String(newSettings.earliestSendTime || '').trim();
+      if (value !== '' && !/^([01]?\d|2[0-3]):[0-5]\d$/.test(value)) {
+        throw new Error('Earliest send time must be in HH:MM format (e.g. 08:30) or left empty.');
+      }
+      updated.earliestSendTime = value === '' ? '' : value.padStart(5, '0');
     }
     if (newSettings.googleClientId !== undefined) {
       updated.googleClientId = newSettings.googleClientId.trim();
